@@ -1,0 +1,3 @@
+baseURL = "http://localhost:1313/"
+title = "my-blog"
+theme = "PaperMod"

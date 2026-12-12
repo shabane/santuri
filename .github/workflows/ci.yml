@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check-test-build:
+    # Linux is the primary/dev-tested platform. macOS and Windows are
+    # best-effort: GUI smoke tests there are manual (no automated
+    # windowed runs in CI).
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check
+        run: cargo check --locked
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --locked

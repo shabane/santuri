@@ -1,0 +1,294 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hugo Post Settings Drawer</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'ocean-blue': '#1B82C1',
+        'placeholder': '#6E6E6E',
+        'selection': '#1E4D6B',
+        'toolbar-surface': '#F3F3F3',
+        'on-toolbar-surface': '#1E1E1E',
+        'light-selection': '#CDE5FF',
+        'light-toolbar-surface': '#1E1E1E',
+        'light-on-toolbar-surface': '#F3F3F3',
+        'live-indicator': '#22C55E',
+        'light-primary': '#1B82C1',
+        'light-on-primary': '#111111',
+        'light-primary-container': '#E0F1FC',
+        'light-on-primary-container': '#003351',
+        'light-surface': '#FFFFFF',
+        'light-on-surface': '#1E1E1E',
+        'light-surface-container-lowest': '#F7F7F7',
+        'light-surface-container-low': '#F3F3F3',
+        'light-surface-container': '#EBEBEB',
+        'light-surface-container-high': '#E2E2E2',
+        'light-on-surface-variant': '#5C5C5C',
+        'light-outline': '#8E8E8E',
+        'light-outline-variant': '#E5E5E5',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'dark-primary': '#1B82C1',
+        'dark-on-primary': '#111111',
+        'dark-primary-container': '#004B74',
+        'dark-on-primary-container': '#CDE5FF',
+        'dark-surface': '#1E1E1E',
+        'dark-on-surface': '#E5E5E5',
+        'dark-surface-container-lowest': '#171717',
+        'dark-surface-container-low': '#242424',
+        'dark-surface-container': '#2A2A2A',
+        'dark-surface-container-high': '#333333',
+        'dark-on-surface-variant': '#A3A3A3',
+        'dark-outline': '#474746',
+        'dark-outline-variant': '#2A2A2A',
+        'dark-error': '#FF897D',
+        'dark-on-error': '#410002',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '48px',
+        'page-margin': '32px',
+      },
+      fontFamily: {
+        'display': ['"Crimson Pro"', 'sans-serif'],
+        'headline': ['"Crimson Pro"', 'sans-serif'],
+        'title': ['"Lato"', 'sans-serif'],
+        'body': ['"Crimson Pro"', 'sans-serif'],
+        'label': ['"Lato"', 'sans-serif'],
+        'mono': ['"Spline Sans Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['42px', { lineHeight: '50px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['32px', { lineHeight: '38px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['22px', { lineHeight: '30px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['20px', { lineHeight: '32px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'label-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'mono-sm': ['13px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '220ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&amp;family=Lato:wght@400;500;600;700&amp;family=Spline+Sans+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body class="bg-dark-surface text-dark-on-surface font-body antialiased selection:bg-selection selection:text-dark-on-surface">
+  <div class="min-h-[1024px] flex flex-col relative overflow-x-hidden" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- 1. Slim Top Navigation Bar (Identical Shell, shifted left of open drawer or full width behind) -->
+    <header class="w-full pr-[412px] pl-gutter-xl py-gutter-lg flex items-center justify-between">
+      <div class="flex items-center gap-gutter-md">
+        <a href="#top" aria-label="Hugo Editorial Home" class="inline-flex items-center gap-gutter-sm text-dark-on-surface hover:opacity-80 transition-opacity duration-state-change ease-state-change">
+          <svg class="w-6 h-6 text-dark-on-surface" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 2 20.5 7 20.5 17 12 22 3.5 17 3.5 7 12 2"></polygon>
+            <path d="M9 8v8M15 8v8M9 12h6"></path>
+          </svg>
+        </a>
+
+        <button data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-gutter-xs rounded px-gutter-sm py-gutter-xs font-label text-label-lg text-dark-on-surface-variant hover:text-dark-on-surface hover:bg-dark-surface-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-dark-primary transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">description</span>
+          <span data-design-text-token="label-lg">Drafts</span>
+          <span class="material-symbols-outlined text-[16px]" aria-hidden="true">expand_more</span>
+        </button>
+
+        <span data-component-id="typography-label" data-component-type="typography" data-component-variant="label" data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">Saved</span>
+      </div>
+
+      <div class="flex items-center gap-gutter-md">
+        <button id="settings-trigger" data-component-id="button-icon-active" data-component-type="button" data-component-variant="icon" type="button" aria-label="Close post settings" aria-expanded="true" aria-controls="post-settings-drawer" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-dark-surface-container text-dark-on-surface focus-visible:outline focus-visible:outline-2 focus-visible:outline-dark-primary transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[20px]">tune</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center rounded-full bg-dark-primary text-dark-on-primary px-gutter-lg py-gutter-sm font-label text-label-lg hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-dark-primary transition-opacity duration-state-change ease-state-change">
+          <span data-design-text-token="label-lg">Publish</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 2. Main Centered Writing Canvas (Dimmed slightly or resting beside drawer) -->
+    <main class="flex-1 w-full flex justify-center pr-[380px] pl-gutter-lg pt-section pb-section">
+      <article class="w-full max-w-[720px] flex flex-col gap-gutter-lg">
+        <div>
+          <label for="post-title-bg" class="sr-only">Post Title</label>
+          <input id="post-title-bg" type="text" value="Designing Static Sites That Feel Effortless" placeholder="Enter title here..." class="w-full bg-transparent border-0 p-0 font-display text-display-lg text-dark-on-surface placeholder:text-placeholder focus:ring-0 focus:outline-none">
+        </div>
+
+        <div class="flex flex-col gap-gutter-lg">
+          <p data-design-text-token="body-lg" class="font-body text-body-lg text-dark-on-surface text-pretty">
+            Great static publishing tools get out of the way the moment you start writing. When your Markdown lives in clean local files and builds in milliseconds, the editor itself should feel just as quiet.
+          </p>
+
+          <p data-design-text-token="body-lg" class="font-body text-body-lg text-dark-on-surface text-pretty">
+            By focusing on typography and negative space, every paragraph breathes on the page. Formatting controls stay invisible until you select a phrase, keeping the canvas calm and intentional.
+          </p>
+
+          <div class="flex items-center gap-gutter-md pt-gutter-sm">
+            <button data-component-id="button-icon-outlined" data-component-type="button" data-component-variant="icon" type="button" aria-label="Insert block" class="inline-flex items-center justify-center w-8 h-8 rounded-full border border-dark-outline text-dark-on-surface-variant">
+              <span class="material-symbols-outlined text-[18px]">add</span>
+            </button>
+            <input type="text" placeholder="Write your story..." aria-label="Continue writing" class="flex-1 bg-transparent border-0 p-0 font-body text-body-lg text-dark-on-surface placeholder:text-placeholder focus:ring-0 focus:outline-none">
+          </div>
+        </div>
+      </article>
+    </main>
+
+    <!-- 5. Hugo Post Settings Slide-over Panel (Open State Preview) -->
+    <aside id="post-settings-drawer" data-component-id="drawer-right" data-component-type="drawer" data-component-variant="right" aria-labelledby="drawer-right-title" class="fixed top-0 right-0 min-h-[1024px] w-[380px] bg-dark-surface-container-low border-l border-dark-outline-variant flex flex-col justify-between z-40" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <div class="flex flex-col">
+        <header class="flex items-center justify-between px-gutter-lg py-gutter-md border-b border-dark-outline-variant">
+          <h2 id="drawer-right-title" data-design-text-token="title-md" class="font-title text-title-md text-dark-on-surface">Post Settings</h2>
+          <button id="drawer-close-btn" type="button" aria-label="Close post settings" class="inline-flex items-center justify-center w-8 h-8 rounded-full text-dark-on-surface-variant hover:text-dark-on-surface hover:bg-dark-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[18px]">close</span>
+          </button>
+        </header>
+
+        <div class="p-gutter-lg flex flex-col gap-gutter-lg">
+          <!-- Featured Image Upload Box -->
+          <div class="flex flex-col gap-gutter-xs">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">Featured Image</span>
+            <button type="button" class="w-full rounded border border-dashed border-dark-outline bg-dark-surface px-gutter-md py-gutter-lg flex flex-col items-center justify-center gap-gutter-xs hover:border-dark-on-surface-variant transition-colors duration-state-change ease-state-change">
+              <span class="material-symbols-outlined text-[24px] text-dark-on-surface-variant">add_photo_alternate</span>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg text-dark-on-surface">Upload cover image</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">16:9 recommended · PNG, JPG, WebP</span>
+            </button>
+          </div>
+
+          <!-- Slug / URL Field -->
+          <label data-component-id="input-field-text" data-component-type="input-field" data-component-variant="text" class="flex flex-col gap-gutter-xs w-full">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">Slug / URL</span>
+            <input type="text" value="designing-static-sites-effortless" placeholder="post-url-slug" class="w-full rounded bg-dark-surface border border-dark-outline-variant px-gutter-md py-gutter-sm font-mono text-mono-sm text-dark-on-surface placeholder:text-placeholder focus:border-dark-primary focus:ring-0 focus:outline-none transition-colors duration-state-change ease-state-change">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">/posts/designing-static-sites-effortless/</span>
+          </label>
+
+          <!-- Meta Description & SEO -->
+          <label class="flex flex-col gap-gutter-xs w-full">
+            <div class="flex items-center justify-between">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">Meta Description</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant tabular-nums">108 / 160</span>
+            </div>
+            <textarea rows="3" placeholder="Concise summary for search engines and Open Graph cards..." class="w-full rounded bg-dark-surface border border-dark-outline-variant px-gutter-md py-gutter-sm font-label text-body-md text-dark-on-surface placeholder:text-placeholder focus:border-dark-primary focus:ring-0 focus:outline-none resize-none transition-colors duration-state-change ease-state-change">Why calm typography and distraction-free Markdown workflows make Hugo static sites a joy to maintain.</textarea>
+          </label>
+
+          <!-- Categories / Tags Input -->
+          <div class="flex flex-col gap-gutter-xs w-full">
+            <label data-component-id="input-field-icon" data-component-type="input-field" data-component-variant="with-icon" class="flex flex-col gap-gutter-xs w-full">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">Categories &amp; Tags</span>
+              <div class="relative flex items-center">
+                <span aria-hidden="true" class="material-symbols-outlined text-[18px] text-dark-on-surface-variant absolute left-3 pointer-events-none">sell</span>
+                <input type="text" placeholder="Add tag (e.g. hugo, editorial)" class="w-full rounded bg-dark-surface border border-dark-outline-variant pl-10 pr-gutter-md py-gutter-sm font-label text-body-md text-dark-on-surface placeholder:text-placeholder focus:border-dark-primary focus:ring-0 focus:outline-none transition-colors duration-state-change ease-state-change">
+              </div>
+            </label>
+            <div class="flex flex-wrap gap-gutter-xs pt-gutter-xs">
+              <span class="inline-flex items-center gap-gutter-xs rounded-full bg-dark-surface-container px-gutter-sm py-1 font-label text-label-sm text-dark-on-surface">
+                <span data-design-text-token="label-sm">hugo</span>
+              </span>
+              <span class="inline-flex items-center gap-gutter-xs rounded-full bg-dark-surface-container px-gutter-sm py-1 font-label text-label-sm text-dark-on-surface">
+                <span data-design-text-token="label-sm">editorial</span>
+              </span>
+              <span class="inline-flex items-center gap-gutter-xs rounded-full bg-dark-surface-container px-gutter-sm py-1 font-label text-label-sm text-dark-on-surface">
+                <span data-design-text-token="label-sm">markdown</span>
+              </span>
+            </div>
+          </div>
+
+          <!-- Draft Toggle Switch -->
+          <div class="pt-gutter-sm border-t border-dark-outline-variant">
+            <label data-component-id="toggle-description" data-component-type="toggle" data-component-variant="with-description" class="flex items-center justify-between gap-gutter-md w-full cursor-pointer">
+              <div class="flex flex-col gap-gutter-xs">
+                <span data-design-text-token="label-lg" class="font-label text-label-lg text-dark-on-surface">Draft</span>
+                <span data-design-text-token="label-sm" id="toggle-desc-draft" class="font-label text-label-sm text-dark-on-surface-variant">Exclude from Hugo production build</span>
+              </div>
+              <button id="draft-toggle-btn" type="button" role="switch" aria-checked="true" aria-describedby="toggle-desc-draft" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full bg-dark-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-dark-primary">
+                <span id="draft-toggle-thumb" class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-dark-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <footer class="px-gutter-lg py-gutter-md border-t border-dark-outline-variant flex items-center justify-between">
+        <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-dark-on-surface-variant">content/posts/</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">TOML / YAML</span>
+      </footer>
+    </aside>
+
+  </div>
+
+  <script>
+    (function () {
+      var draftToggleBtn = document.getElementById('draft-toggle-btn');
+      var draftToggleThumb = document.getElementById('draft-toggle-thumb');
+      if (draftToggleBtn && draftToggleThumb) {
+        draftToggleBtn.addEventListener('click', function () {
+          var checked = draftToggleBtn.getAttribute('aria-checked') === 'true';
+          var next = !checked;
+          draftToggleBtn.setAttribute('aria-checked', String(next));
+          if (next) {
+            draftToggleBtn.classList.remove('bg-dark-surface-container-high');
+            draftToggleBtn.classList.add('bg-dark-primary');
+            draftToggleThumb.classList.remove('translate-x-0', 'bg-dark-on-surface');
+            draftToggleThumb.classList.add('translate-x-5', 'bg-dark-on-primary');
+          } else {
+            draftToggleBtn.classList.remove('bg-dark-primary');
+            draftToggleBtn.classList.add('bg-dark-surface-container-high');
+            draftToggleThumb.classList.remove('translate-x-5', 'bg-dark-on-primary');
+            draftToggleThumb.classList.add('translate-x-0', 'bg-dark-on-surface');
+          }
+        });
+      }
+    })();
+  </script>
+
+
+</body></html>

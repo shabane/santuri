@@ -1,0 +1,5 @@
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <!-- Extracted from docs/pre designed UI/hugo_writing_editor/code.html (logo, lines 134-137) -->
+  <polygon points="12 2 20.5 7 20.5 17 12 22 3.5 17 3.5 7 12 2"></polygon>
+  <path d="M9 8v8M15 8v8M9 12h6"></path>
+</svg>

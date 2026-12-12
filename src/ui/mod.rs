@@ -1,0 +1,15 @@
+//! UI components — Phase 1 shell.
+//! Stitch source: `docs/pre designed UI/hugo_editor_with_content_tree/code.html`
+//! (header) + `hugo_writing_editor/code.html` (canvas).
+
+pub mod bidi;
+pub mod editor;
+pub mod floating_toolbar;
+pub mod icons;
+pub mod inline_inserter;
+pub mod markdown;
+pub mod notice;
+pub mod settings_drawer;
+pub mod sidebar;
+pub mod text_field;
+pub mod top_bar;

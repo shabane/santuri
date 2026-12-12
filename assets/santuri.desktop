@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Santuri
+Comment=Hugo markdown editor
+Exec=santuri %F
+Icon=santuri
+Terminal=false
+Type=Application
+Categories=Office;TextEditor;
+StartupNotify=true
