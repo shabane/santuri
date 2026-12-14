@@ -53,11 +53,27 @@ impl HugoOutput {
         if self.tail.len() == DIAGNOSTIC_LINES {
             self.tail.pop_front();
         }
-        self.tail.push_back(line.chars().take(512).collect());
+        let limit = if is_error_line(line) {
+            MAX_LOG_LINE_BYTES as usize
+        } else {
+            512
+        };
+        self.tail.push_back(line.chars().take(limit).collect());
     }
 
     fn describe(&self, mut message: String) -> String {
+        let has_error = self.tail.iter().any(|line| is_error_line(line));
+        if self
+            .tail
+            .iter()
+            .any(|line| line.contains("You need to install Dart Sass"))
+        {
+            message.push_str("\nThis site's styles require standalone Dart Sass (sass) on PATH.");
+        }
         for line in &self.tail {
+            if has_error && !is_error_line(line) {
+                continue;
+            }
             // Hugo prints Cobra's flag help on some config errors.
             if line.starts_with('-') || line.starts_with("Use \"hugo server [command] --help\"") {
                 continue;
@@ -67,6 +83,10 @@ impl HugoOutput {
         }
         message
     }
+}
+
+fn is_error_line(line: &str) -> bool {
+    line.starts_with("ERROR ") || line.starts_with("Error:")
 }
 
 impl HugoServer {
@@ -417,6 +437,23 @@ mod tests {
             true,
         );
         assert!(output.port_in_use);
+    }
+
+    #[test]
+    fn startup_diagnostics_preserve_the_cause_of_a_long_render_error() {
+        let render_error = format!(
+            "ERROR error building site: {} TOCSS-DART: You need to install Dart Sass.",
+            "/path/to/a/template.html ".repeat(45)
+        );
+        let mut output = HugoOutput::default();
+        output.record("Watching for changes in content", 1313, true);
+        output.record("Built in 13 ms", 1313, true);
+        output.record(&render_error, 1313, true);
+
+        let diagnostic = output.describe("Hugo Live Preview exited during startup.".into());
+        assert!(diagnostic.contains("You need to install Dart Sass"));
+        assert!(!diagnostic.contains("Watching for changes"));
+        assert!(!diagnostic.contains("Built in"));
     }
 
     #[test]
