@@ -26,12 +26,16 @@ use gpui::{
 };
 
 use crate::Root;
+use crate::hugo::document::DiskSnapshot;
 use crate::hugo::{Frontmatter, OpenDoc};
 use crate::{BoldSel, CopySel, CutSel, ItalicSel, PasteSel, RedoDoc, SaveDoc, SelectAll, ToggleMarkdown, UndoDoc};
 use crate::theme::{color::Palette, font, pt, radius, r#type};
 
 use super::italic::ItalicGlyphs;
-use super::{bidi, floating_toolbar, inline_inserter, markdown::{self, Block, LineView}};
+use super::{
+    bidi, floating_toolbar, inline_inserter,
+    markdown::{self, Block, LineKind, LineView},
+};
 
 /// Debounce from ADR-004.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -124,6 +128,7 @@ pub struct Editor {
     /// visible; rendering itself is unchanged.
     scroll: gpui::ScrollHandle,
     path: Option<std::path::PathBuf>,
+    disk: DiskSnapshot,
     fm: Frontmatter,
     title: String,
     title_cursor: usize,
@@ -135,6 +140,7 @@ pub struct Editor {
     vertical_x: Option<Pixels>,
     caret_affinity: Option<(RowKey, Pixels)>,
     dirty: bool,
+    save_blocked: bool,
     save_seq: u64,
     focus_needed: bool,
     /// Show raw markdown markers instead of hiding them.
@@ -175,6 +181,7 @@ impl Editor {
             focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             path: None,
+            disk: DiskSnapshot::Missing,
             fm: Frontmatter::empty_toml(),
             title: String::new(),
             title_cursor: 0,
@@ -186,6 +193,7 @@ impl Editor {
             vertical_x: None,
             caret_affinity: None,
             dirty: false,
+            save_blocked: false,
             save_seq: 0,
             focus_needed: false,
             show_markdown: false,
@@ -211,17 +219,20 @@ impl Editor {
         let mut lines: Vec<String> = doc.body.lines().map(str::to_string).collect();
         if doc.body.ends_with('\n')
             && lines.last().is_some_and(|line| {
-                markdown::hard_break_suffix(line) > 0
-                    && markdown::block_content(line).0 == Block::Text
+                markdown::is_blank_line(line)
+                    || (markdown::hard_break_suffix(line) > 0
+                        && markdown::block_content(line).0 == Block::Text
+                        && markdown::line_kinds(&lines).last() == Some(&LineKind::Text))
             })
-            && markdown::line_kinds(&lines).last() == Some(&markdown::LineKind::Text)
         {
+            // Reopen the editable row after a trailing paragraph or hard break.
             lines.push(String::new());
         }
         if lines.is_empty() {
             lines.push(String::new());
         }
         self.path = Some(doc.path.clone());
+        self.disk = doc.disk;
         self.fm = doc.fm;
         self.title_cursor = doc.title.chars().count();
         self.title = doc.title;
@@ -233,6 +244,8 @@ impl Editor {
         self.vertical_x = None;
         self.caret_affinity = None;
         self.dirty = false;
+        self.save_blocked = false;
+        self.save_seq = self.save_seq.wrapping_add(1);
         self.focus_needed = true;
         self.history.clear();
         self.h_idx = 0;
@@ -242,6 +255,15 @@ impl Editor {
         self.view_cache = None;
         self.wrap_cache = None;
         self.content_rev = self.content_rev.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_document(&mut self, cx: &mut Context<Self>) {
+        let mut empty = Self::new(cx);
+        empty.root = self.root.take();
+        empty.save_seq = self.save_seq.wrapping_add(1);
+        empty.show_markdown = self.show_markdown;
+        *self = empty;
         cx.notify();
     }
 
@@ -320,23 +342,26 @@ impl Editor {
         self.dirty
     }
 
-    /// (title, body, serialized front matter) for external-change detection.
-    pub fn doc_signature(&self) -> Option<(String, String, String)> {
-        if self.path.is_none() {
-            return None;
-        }
-        Some((
-            self.title.clone(),
-            self.lines.join("\n"),
-            self.fm.serialize(),
-        ))
+    pub(crate) fn matches_disk(&self, doc: &OpenDoc) -> bool {
+        self.path.as_ref() == Some(&doc.path) && self.disk == doc.disk
+    }
+
+    #[cfg(test)]
+    pub(crate) fn document_body(&self) -> String {
+        self.lines.join("\n")
     }
 
     pub fn status_text(&self) -> String {
         if self.path.is_none() {
             return "No file".to_string();
         }
-        if self.dirty { "Saving…".to_string() } else { "Saved".to_string() }
+        if self.save_blocked {
+            "Save blocked".to_string()
+        } else if self.dirty {
+            "Saving…".to_string()
+        } else {
+            "Saved".to_string()
+        }
     }
 
     // ---------- selection ----------
@@ -688,8 +713,8 @@ impl Editor {
             chars.pop();
             self.lines[l] = format!("{}{}", chars.into_iter().collect::<String>(), post);
             self.cursor = (l, c - 1);
-        } else if l > 0 {
-            self.join_with_next_line(l - 1);
+        } else if let Some(previous) = self.adjacent_body_line(l, false) {
+            self.join_lines(previous, l);
         } else {
             return;
         }
@@ -734,12 +759,51 @@ impl Editor {
             let mut chars = post.chars();
             chars.next();
             self.lines[l] = format!("{pre}{}", chars.collect::<String>());
-        } else if l + 1 < self.lines.len() {
-            self.join_with_next_line(l);
+        } else if let Some(next) = self.adjacent_body_line(l, true) {
+            self.join_lines(l, next);
         } else {
             return;
         }
         self.after_edit(cx);
+    }
+
+    /// One blank Markdown line supplies the paragraph gap in the writing
+    /// canvas. Extra blank lines remain editable, as does the separator in
+    /// source mode. All source lines still participate in selection and save.
+    fn paragraph_separator(&self, line: usize, kinds: Option<&[LineKind]>) -> bool {
+        if line == 0 || line + 1 >= self.lines.len() || !markdown::is_blank_line(&self.lines[line]) {
+            return false;
+        }
+        let mut preceding = line - 1;
+        if preceding > 0
+            && markdown::is_blank_line(&self.lines[preceding])
+            && markdown::hard_break_suffix(&self.lines[preceding - 1]) > 0
+        {
+            // A pending empty hard-break row can precede the separator.
+            preceding -= 1;
+        } else if markdown::hard_break_suffix(&self.lines[preceding]) > 0
+            && markdown::is_blank_line(&self.lines[line + 1])
+        {
+            return false;
+        }
+        (markdown::is_unindented_prose(&self.lines[preceding])
+            || self.image_block(preceding).is_some())
+            && kinds.map_or_else(
+                || markdown::line_kinds(&self.lines)[preceding],
+                |kinds| kinds[preceding],
+            ) == LineKind::Text
+    }
+
+    fn adjacent_body_line(&self, line: usize, forward: bool) -> Option<usize> {
+        let step = if forward { 1 } else { -1 };
+        let adjacent = line.checked_add_signed(step)?;
+        if adjacent >= self.lines.len() {
+            None
+        } else if !self.show_markdown && self.paragraph_separator(adjacent, None) {
+            adjacent.checked_add_signed(step)
+        } else {
+            Some(adjacent)
+        }
     }
 
     fn hard_break_at(&self, line: usize) -> usize {
@@ -756,8 +820,9 @@ impl Editor {
             })
         {
             let kinds = markdown::line_kinds(&self.lines);
-            if kinds[line] == markdown::LineKind::Text
-                && kinds[line + 1] == markdown::LineKind::Text
+            if kinds[line] == LineKind::Text
+                && kinds[line + 1] == LineKind::Text
+                && !self.paragraph_separator(line + 1, Some(&kinds))
             {
                 return suffix;
             }
@@ -773,13 +838,14 @@ impl Editor {
         }
     }
 
-    fn join_with_next_line(&mut self, line: usize) {
+    fn join_lines(&mut self, line: usize, next: usize) {
         let suffix = self.hard_break_at(line);
         let end = self.lines[line].len() - suffix;
-        let next = self.lines.remove(line + 1);
+        let tail = self.lines.remove(next);
+        self.lines.drain(line + 1..next);
         self.lines[line].truncate(end);
         let col = self.lines[line].chars().count();
-        self.lines[line].push_str(&next);
+        self.lines[line].push_str(&tail);
         self.set_position((line, col));
     }
 
@@ -793,29 +859,44 @@ impl Editor {
         }
         self.checkpoint(OpKind::Structural);
         self.delete_selection();
-        // Enter on a picture opens a fresh paragraph below it.
-        if self.cursor_line_is_image() {
-            let l = self.cursor.0;
-            self.lines.insert(l + 1, String::new());
-            self.cursor = (l + 1, 0);
-            self.desired_col = 0;
-            self.after_edit(cx);
-            return;
-        }
         let (l, c) = self.cursor;
-        let (pre, post) = split_at(&self.lines[l], c);
+        let source = &self.lines[l];
+        let image = self.cursor_line_is_image();
+        // Keep a picture intact and open the next row below it.
+        let (pre, post) = if image {
+            (source.as_str(), "")
+        } else {
+            split_at(source, c)
+        };
         let (mut pre, post) = (pre.to_string(), post.to_string());
+        let outside_fence = markdown::line_kinds(&self.lines)[l] == LineKind::Text;
         if hard
-            && markdown::line_kinds(&self.lines)[l] == markdown::LineKind::Text
-            && markdown::block_content(&self.lines[l]).0 == Block::Text
+            && !image
+            && outside_fence
+            && markdown::block_content(source).0 == Block::Text
             && markdown::hard_break_suffix(&pre) == 0
         {
             pre.push_str("  ");
         }
+        let paragraph_break = !hard
+            && outside_fence
+            && (image || (markdown::is_unindented_prose(source) && !pre.is_empty()));
         self.lines[l] = pre;
-        self.lines.insert(l + 1, post.to_string());
-        self.cursor = (l + 1, 0);
-        self.desired_col = 0;
+        let mut next = l + 1;
+        if paragraph_break {
+            // At the end of a paragraph, reuse the existing separator if
+            // there is one. Enter then opens one editable blank row.
+            let existing_separator = self
+                .lines
+                .get(next)
+                .is_some_and(|line| markdown::is_blank_line(line));
+            if !post.is_empty() || !existing_separator {
+                self.lines.insert(next, String::new());
+            }
+            next += 1;
+        }
+        self.lines.insert(next, post);
+        self.set_position((next, 0));
         self.after_edit(cx);
     }
 
@@ -887,13 +968,10 @@ impl Editor {
             let source_byte = view.map_or(target, |v| v.display_to_source(target));
             return (line, source[..source_byte].chars().count());
         }
-        if self.field == Field::Body {
-            if forward && line + 1 < self.lines.len() {
-                return (line + 1, 0);
-            }
-            if !forward && line > 0 {
-                return (line - 1, self.line_end(line - 1));
-            }
+        if self.field == Field::Body
+            && let Some(adjacent) = self.adjacent_body_line(line, forward)
+        {
+            return (adjacent, if forward { 0 } else { self.line_end(adjacent) });
         }
         (line, if forward { self.line_end(line) } else { 0 })
     }
@@ -964,14 +1042,13 @@ impl Editor {
         let (line, col) = self.position();
         let target = if self.field == Field::Title {
             (0, if forward { self.line_end(0) } else { 0 })
-        } else if forward && line + 1 < self.lines.len() {
-            (line + 1, 0)
         } else if forward {
-            (line, self.line_end(line))
+            self.adjacent_body_line(line, true)
+                .map_or((line, self.line_end(line)), |next| (next, 0))
         } else {
             (
                 if col == 0 {
-                    line.saturating_sub(1)
+                    self.adjacent_body_line(line, false).unwrap_or(line)
                 } else {
                     line
                 },
@@ -1007,10 +1084,8 @@ impl Editor {
             }
         }
         let target = self
-            .cursor
-            .0
-            .saturating_add_signed(lines)
-            .min(self.lines.len() - 1);
+            .adjacent_body_line(self.cursor.0, lines > 0)
+            .unwrap_or(self.cursor.0);
         let desired = self.desired_col;
         self.move_to((target, desired.min(self.line_end(target))), extend);
         self.desired_col = desired;
@@ -1343,12 +1418,7 @@ impl Editor {
     /// the caller (always `Root::publish`, which already holds Root)
     /// refreshes and surfaces errors itself to avoid nested `root.update`.
     pub fn publish(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        if self.path.is_none() {
-            return Ok(());
-        }
-        self.checkpoint(OpKind::Structural);
-        self.fm.set_bool("draft", false);
-        self.save_now(cx)
+        self.save(true, cx)
     }
 
     /// Shared post-save step for contexts that do NOT already hold Root
@@ -1545,27 +1615,40 @@ impl Editor {
     /// `root.update` inside an outer `root.update`, e.g. via Publish,
     /// panics in GPUI's entity map).
     pub(crate) fn save_now(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.save(false, cx)
+    }
+
+    fn save(&mut self, publish: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
         // `OpenDoc::serialize` writes `self.title` back into front matter,
         // so theme fields we never touched round-trip untouched.
-        let doc = OpenDoc {
+        let mut doc = OpenDoc {
             path: path.clone(),
             fm: self.fm.clone(),
             has_fm: true,
             title: self.title.clone(),
             body: self.lines.join("\n"),
+            disk: self.disk.clone(),
         };
+        if publish {
+            doc.fm.set_bool("draft", false);
+        }
         match doc.save() {
             Ok(()) => {
+                if publish {
+                    self.checkpoint(OpKind::Structural);
+                    self.fm = doc.fm;
+                }
+                self.disk = doc.disk;
                 self.dirty = false;
+                self.save_blocked = false;
                 cx.notify();
                 Ok(())
             }
             Err(err) => {
-                // Keep `dirty` so the next tick retries. The message goes
-                // to the caller (banner) — we must not re-enter `Root` here.
+                self.save_blocked = true;
                 cx.notify();
                 Err(format!("Could not save {}: {err}", path.display()))
             }
@@ -2451,6 +2534,7 @@ impl Render for Editor {
         }
 
         if self.path.is_none() {
+            let has_site = self.root.as_ref().is_some_and(|root| root.read(cx).site_ref().is_some());
             return div()
                 .id("editor-empty")
                 .flex_1()
@@ -2465,7 +2549,11 @@ impl Render for Editor {
                     div()
                         .text_size(px(r#type::BODY_SIZE))
                         .text_color(colors.on_variant)
-                        .child("Select a post from the sidebar — or press + New Post."),
+                        .child(if has_site {
+                            "Select a post from the sidebar or create a new post."
+                        } else {
+                            "Open a Hugo project to start writing."
+                        }),
                 );
         }
 
@@ -2502,9 +2590,10 @@ impl Render for Editor {
                     if kinds.get(idx).is_some_and(|k| *k != markdown::LineKind::Text) {
                         LineView::plain(l)
                     } else {
-                        let continues = kinds.get(idx + 1) == Some(&markdown::LineKind::Text)
+                        let continues = kinds.get(idx + 1) == Some(&LineKind::Text)
                             && markdown::block_content(&self.lines[idx + 1]).0 == Block::Text
-                            && self.image_block(idx + 1).is_none();
+                            && self.image_block(idx + 1).is_none()
+                            && !self.paragraph_separator(idx + 1, Some(&kinds));
                         markdown::document_line_view(l, self.show_markdown, continues)
                     }
                 })
@@ -2597,6 +2686,10 @@ impl Render for Editor {
                 .get(idx)
                 .copied()
                 .unwrap_or(markdown::LineKind::Text);
+            let editing = self.field == Field::Body && self.cursor.0 == idx;
+            if !self.show_markdown && !editing && self.paragraph_separator(idx, Some(&kinds)) {
+                continue;
+            }
             // Fenced code: the block body paints as one tight mono box;
             // fence lines themselves are hidden unless the caret is on them
             // (then the raw ```` ``` ```` is shown so it stays editable).
@@ -2610,7 +2703,6 @@ impl Render for Editor {
                 kind,
                 markdown::LineKind::FenceOpen | markdown::LineKind::FenceClose
             ) {
-                let editing = self.field == Field::Body && self.cursor.0 == idx;
                 if !self.show_markdown && !editing {
                     continue;
                 }
@@ -3465,6 +3557,43 @@ mod ui_key_tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
 
+    #[gpui::test]
+    fn failed_publish_keeps_a_pending_draft_unpublished_when_autosave_retries(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("post.md");
+        let original = "+++\ntitle = \"T\"\ndraft = true\n+++\nOriginal";
+        std::fs::write(&path, original).unwrap();
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor
+        });
+        editor.update(cx, |editor, cx| {
+            editor.lines[0] = "Unsaved".into();
+            editor.after_edit(cx);
+            std::fs::write(&path, "External edit").unwrap();
+            assert!(editor.publish(cx).is_err());
+            assert!(editor.fm_draft());
+            assert!(editor.is_dirty());
+            assert_eq!(editor.status_text(), "Save blocked");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "External edit");
+
+            editor.autosave_tick(editor.save_seq, cx);
+            assert!(editor.is_dirty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "External edit");
+
+            std::fs::write(&path, original).unwrap();
+            editor.autosave_tick(editor.save_seq, cx);
+            assert!(!editor.is_dirty());
+            let saved = OpenDoc::load(&path).unwrap();
+            assert_eq!(saved.body, "Unsaved");
+            assert_eq!(saved.fm.get_bool("draft"), Some(true));
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn markdown_emphasis_preserves_the_body_face_in_both_display_modes() {
@@ -3632,15 +3761,131 @@ mod ui_key_tests {
         assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.clone()), ["سلامدنیا"]);
         cx.simulate_keystrokes("home left left left left enter");
         cx.run_until_parked();
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.cursor), (2, 0));
         let first = cx.debug_bounds("row-0-0").unwrap();
-        let second = cx.debug_bounds("row-1-0").unwrap();
-        assert!(second.top() > first.bottom());
+        let second = cx.debug_bounds("row-2-0").unwrap();
+        assert_eq!(second.top() - first.bottom(), px(pt::LG));
+        assert!(cx.debug_bounds("row-1-0").is_none());
+        cx.simulate_keystrokes("ctrl-s");
+        assert_eq!(OpenDoc::load(&path).unwrap().body, "سلام\n\nدنیا");
+        cx.simulate_keystrokes("ctrl-shift-m");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("row-1-0").is_some());
+        cx.simulate_keystrokes("ctrl-shift-m");
+        cx.simulate_keystrokes("right");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.cursor), (0, 4));
+        cx.simulate_keystrokes("left");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.cursor), (2, 0));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.clone()), ["سلامدنیا"]);
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.clone()), ["سلام", "", "دنیا"]);
+        cx.simulate_keystrokes("end delete");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.clone()), ["سلامدنیا"]);
+        cx.simulate_keystrokes("ctrl-z");
 
-        cx.simulate_keystrokes("end ctrl-enter ctrl-s");
+        let document_end = if cfg!(target_os = "macos") {
+            "cmd-down"
+        } else {
+            "ctrl-end"
+        };
+        cx.simulate_keystrokes(&format!("{document_end} ctrl-enter ctrl-s"));
         let doc = OpenDoc::load(&path).unwrap();
-        assert_eq!(doc.body, "سلام\nدنیا  \n");
+        assert_eq!(doc.body, "سلام\n\nدنیا  \n");
         editor.update(&mut cx.to_async(), |ed, cx| ed.open(doc, cx));
-        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.len()), 3);
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.len()), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn enter_reuses_an_existing_separator_and_reopens_a_trailing_paragraph(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-enter-paragraph");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "First\n\nSecond");
+        cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(OpenDoc::load(&path).unwrap(), cx);
+            editor.set_position((0, 5));
+            editor.insert_newline(true, cx);
+            assert_eq!(editor.cursor, (1, 0));
+            assert_eq!(editor.hard_break_at(0), 2);
+            assert!(!editor.paragraph_separator(1, None));
+            assert!(editor.paragraph_separator(2, None));
+            editor.backspace(cx);
+            assert_eq!(editor.lines, ["First", "", "Second"]);
+
+            editor.insert_newline(false, cx);
+            assert_eq!(editor.lines, ["First", "", "", "Second"]);
+            assert_eq!(editor.cursor, (2, 0));
+
+            editor.set_position((3, 6));
+            editor.insert_newline(false, cx);
+            editor.save_now(cx).unwrap();
+            let reloaded = OpenDoc::load(&path).unwrap();
+            assert_eq!(reloaded.body, "First\n\n\nSecond\n\n");
+            editor.open(reloaded, cx);
+            assert_eq!(editor.lines, ["First", "", "", "Second", "", ""]);
+            editor
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn enter_keeps_literal_lines_in_lists_and_code(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-enter-markdown-blocks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "- bullet\n  continuation\n```\ncode\n```");
+        let doc = OpenDoc::load(&path).unwrap();
+        cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            for (line, column) in [(0, 8), (1, 14), (3, 4)] {
+                editor.open(doc.clone(), cx);
+                editor.set_position((line, column));
+                editor.insert_newline(false, cx);
+                assert_eq!(editor.lines.len(), 6);
+                assert_eq!(editor.lines[line], doc.body.lines().nth(line).unwrap());
+                assert!(editor.lines[line + 1].is_empty());
+                assert_eq!(editor.cursor, (line + 1, 0));
+            }
+            editor
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    #[ignore = "requires Hugo on PATH"]
+    fn saved_newlines_render_as_paragraphs_and_line_breaks_in_hugo(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("santuri-hugo-breaks-{}", std::process::id()));
+        let content = dir.join("content");
+        let layouts = dir.join("layouts/_default");
+        std::fs::create_dir_all(&content).unwrap();
+        std::fs::create_dir_all(&layouts).unwrap();
+        std::fs::write(dir.join("hugo.toml"), "baseURL = 'https://example.org/'\n").unwrap();
+        std::fs::write(layouts.join("single.html"), "{{ .Content }}").unwrap();
+        cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            for (name, hard) in [("paragraph.md", false), ("line.md", true)] {
+                let path = write_doc(&content, name, "سلامدنیا");
+                editor.open(OpenDoc::load(&path).unwrap(), cx);
+                editor.set_position((0, 4));
+                editor.insert_newline(hard, cx);
+                editor.save_now(cx).unwrap();
+            }
+            editor
+        });
+        let output = std::process::Command::new("hugo")
+            .current_dir(&dir)
+            .output()
+            .expect("Hugo on PATH");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let paragraph = std::fs::read_to_string(dir.join("public/paragraph/index.html")).unwrap();
+        let line = std::fs::read_to_string(dir.join("public/line/index.html")).unwrap();
+        assert_eq!(paragraph.trim(), "<p>سلام</p>\n<p>دنیا</p>");
+        assert_eq!(line.trim(), "<p>سلام<br>\nدنیا</p>");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3,14 +3,92 @@
 //! lines 222-257. Sidebar toggle and settings collapse now mutate `Root`;
 //! Live Preview (eye) and Publish stay visual until Phase 6 (ADR-003).
 
+use std::path::{MAIN_SEPARATOR, Path};
+
 use gpui::{
-    ClickEvent, Context, Div, Entity, IntoElement, Role, Window, deferred, div, prelude::*, px,
+    ClickEvent, Context, Div, Entity, FontWeight, IntoElement, Role, SharedString, Window,
+    deferred, div, prelude::*, px,
 };
 
 use crate::Root;
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
 use crate::ui::icons;
+
+pub fn file_breadcrumb(
+    path: &Path,
+    project_root: Option<&Path>,
+    colors: Palette,
+) -> Option<impl IntoElement> {
+    let relative = project_root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path);
+    let filename = relative.file_name()?.to_string_lossy().into_owned();
+    let display_path = relative.to_string_lossy().replace(MAIN_SEPARATOR, "/");
+    let folders = relative
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| {
+            let names = parent
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>();
+            format!("{} ›", names.join(" › "))
+        });
+    let absolute_path: SharedString = path.display().to_string().into();
+    let description = format!("Open file: {display_path}");
+
+    Some(
+        div()
+            .id(absolute_path.clone())
+            .debug_selector(move || format!("breadcrumb:{display_path}").into())
+            .role(Role::Group)
+            .aria_label(description)
+            .tooltip(move |_, cx| cx.new(|_| FilePathTooltip(absolute_path.clone())).into())
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .h(px(28.0))
+            .px(px(pt::XL))
+            .gap(px(pt::SM))
+            .label_sm()
+            .text_color(colors.on_variant)
+            .child(
+                icons::article(colors.on_variant)
+                    .size(px(14.0))
+                    .flex_shrink_0(),
+            )
+            .children(folders.map(|folders| div().min_w_0().truncate().child(folders)))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(0.1)
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.on_surface)
+                    .child(filename),
+            ),
+    )
+}
+
+struct FilePathTooltip(SharedString);
+
+impl Render for FilePathTooltip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::for_window(window);
+        div()
+            .max_w(px(520.0))
+            .rounded(px(radius::SM))
+            .border_1()
+            .border_color(colors.outline_variant)
+            .bg(colors.drawer)
+            .text_color(colors.on_surface)
+            .label_sm()
+            .px(px(pt::SM))
+            .py(px(pt::XS))
+            .child(self.0.clone())
+    }
+}
 
 pub struct TopBar {
     root: Option<Entity<Root>>,
@@ -34,6 +112,14 @@ impl TopBar {
         if let Some(root) = self.root.clone() {
             root.update(cx, |root, cx| root.toggle_sidebar(cx));
         }
+    }
+
+    fn open_project(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.drafts_open = false;
+        if let Some(root) = self.root.clone() {
+            root.update(cx, Root::choose_project);
+        }
+        cx.notify();
     }
 
     fn toggle_drawer(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -171,13 +257,24 @@ impl TopBar {
 impl Render for TopBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Palette::for_window(window);
-        let (project, theme, status, live, sidebar_visible, drawer_open) = match self.root.clone() {
+        let (
+            project,
+            theme,
+            status,
+            has_site,
+            live,
+            starting_preview,
+            sidebar_visible,
+            drawer_open,
+        ) = match self.root.clone() {
             Some(root) => root.read_with(cx, |root, cx| {
                 (
                     root.project_name(),
                     root.theme_name(),
                     root.status_text(cx),
+                    root.site_ref().is_some(),
                     root.server_running(),
+                    root.preview_starting(),
                     root.sidebar_visible(),
                     root.drawer_open(),
                 )
@@ -186,6 +283,8 @@ impl Render for TopBar {
                 "No site".to_string(),
                 String::new(),
                 "—".to_string(),
+                false,
+                false,
                 false,
                 false,
                 false,
@@ -241,6 +340,28 @@ impl Render for TopBar {
                             }),
                     )
                     .when(minimal, |bar| bar.child(self.drafts_switcher(cx, colors)))
+                    .child(
+                        div()
+                            .id("open-project")
+                            .debug_selector(|| "open-project".into())
+                            .role(Role::Button)
+                            .aria_label("Open Hugo Project")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(pt::SM))
+                            .h(px(36.0))
+                            .rounded(px(radius::FULL))
+                            .text_color(colors.on_variant)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.container))
+                            .on_click(cx.listener(Self::open_project))
+                            .child(icons::folder(colors.on_variant).size(px(20.0)))
+                            .when(has_site, |button| button.w(px(36.0)))
+                            .when(!has_site, |button| {
+                                button.px(px(pt::SM)).label_lg().child("Open Hugo Project")
+                            }),
+                    )
                     .when(!minimal, |bar| {
                         bar.child(
                             div()
@@ -269,7 +390,13 @@ impl Render for TopBar {
                                 .child(div().label_sm().text_color(colors.on_variant).child(theme)),
                         )
                     })
-                    .child(div().label_sm().text_color(colors.on_variant).child(status)),
+                    .child(div().label_sm().text_color(colors.on_variant).child(
+                        if starting_preview {
+                            "Starting preview…".to_string()
+                        } else {
+                            status
+                        },
+                    )),
             )
             .child(
                 div()
@@ -281,13 +408,18 @@ impl Render for TopBar {
                         div()
                             .id("preview-toggle")
                             .role(Role::Button)
-                            .aria_label("Toggle Live Preview")
+                            .aria_label(if starting_preview {
+                                "Starting Live Preview"
+                            } else {
+                                "Open Live Preview"
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
                             .size(px(36.0))
                             .rounded(px(radius::FULL))
                             .when(live, |button| button.bg(colors.container))
+                            .when(starting_preview, |button| button.opacity(0.5))
                             .cursor_pointer()
                             .hover(|style| style.bg(colors.container))
                             .on_click(cx.listener(Self::toggle_preview))

@@ -10,14 +10,21 @@ mod hugo;
 mod theme;
 mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, Entity, IntoElement, KeyBinding, QuitMode, Window, WindowBounds,
-    WindowOptions, actions, div, prelude::*, px, size,
+    App, Bounds, Context, Entity, IntoElement, KeyBinding, PathPromptOptions, QuitMode, Task,
+    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use hugo::{FileEntry, HugoProject, HugoServer, OpenDoc, detect_project, open_browser, scan_content};
+use hugo::{
+    FileEntry, HugoProject, HugoServer, OpenDoc, detect_project, open_browser, scan_content,
+};
 use ui::{editor::Editor, settings_drawer::SettingsDrawer, sidebar::Sidebar, top_bar::TopBar};
 
 actions!(
@@ -34,6 +41,7 @@ actions!(
         RedoDoc,
         ToggleSidebar,
         ToggleMarkdown,
+        OpenProject,
     ]
 );
 
@@ -51,7 +59,22 @@ pub struct Root {
     sidebar: Entity<Sidebar>,
     editor: Entity<Editor>,
     drawer: Entity<SettingsDrawer>,
+    preview: Option<Preview>,
+    pending_preview_cleanup: Vec<mpsc::Receiver<()>>,
+    project_picker: Option<Task<()>>,
+    content_watch: Option<(RecommendedWatcher, Task<()>)>,
+}
+
+struct Preview {
+    cancelled: Arc<AtomicBool>,
     server: Option<HugoServer>,
+    _task: Task<()>,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 /// A user-facing notice (error toast). Rendered as a dismissible banner
@@ -82,7 +105,10 @@ impl Root {
             sidebar,
             editor,
             drawer,
-            server: None,
+            preview: None,
+            pending_preview_cleanup: Vec::new(),
+            project_picker: None,
+            content_watch: None,
         }
     }
 
@@ -94,44 +120,74 @@ impl Root {
         let this = cx.entity();
         let close_root = this.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            close_root
-                .update(cx, Root::flush_pending_save)
-                .unwrap_or(true)
+            close_root.update(cx, Root::prepare_close).unwrap_or(true)
         });
+        cx.on_app_quit(|root, cx| {
+            root.stop_project_tasks();
+            let pending = std::mem::take(&mut root.pending_preview_cleanup);
+            let executor = cx.background_executor().clone();
+            async move {
+                for worker in pending {
+                    while worker.try_recv() == Err(TryRecvError::Empty) {
+                        executor.timer(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        })
+        .detach();
         self.top_bar.update(cx, |c, _| c.set_root(this.clone()));
         self.sidebar.update(cx, |c, _| c.set_root(this.clone()));
         self.editor.update(cx, |c, _| c.set_root(this.clone()));
         let editor = self.editor.clone();
         self.drawer
             .update(cx, |c, cx| c.set_wiring(this, editor, cx));
-        // Live `content/` watcher: external edits (another editor, `hugo
-        // new`, git pull) rescan the sidebar and silently reload the open
-        // file when its buffer is clean. Dirty buffers are never clobbered.
-        if let Some(site) = &self.site {
-            let dir = site.content_dir.clone();
-            let (tx, rx) = std::sync::mpsc::channel::<()>();
-            std::thread::Builder::new()
-                .name("santuri-watch".to_string())
-                .spawn(move || watch_loop(&dir, tx))
-                .ok();
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(2))
-                        .await;
-                    let mut bumped = false;
-                    while rx.try_recv().is_ok() {
-                        bumped = true;
-                    }
-                    if bumped {
-                        let _ = this.update(cx, |root, cx| root.reload_if_changed(cx));
-                    }
-                }
-                #[allow(unreachable_code)]
-                Ok::<(), std::convert::Infallible>(())
-            })
-            .detach_and_log_err(cx);
+        self.watch_content(cx);
+    }
+
+    fn prepare_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.flush_pending_save(cx) {
+            return false;
         }
+        self.stop_project_tasks();
+        true
+    }
+
+    fn stop_project_tasks(&mut self) {
+        self.project_picker = None;
+        self.content_watch = None;
+        self.preview = None;
+    }
+
+    fn watch_content(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.site.as_ref().map(|site| site.content_dir.clone()) else {
+            return;
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            if result.is_ok_and(|event| !event.kind.is_access()) {
+                let _ = tx.try_send(());
+            }
+        })
+        .and_then(|mut watcher| {
+            watcher.watch(&dir, RecursiveMode::Recursive)?;
+            Ok(watcher)
+        });
+        let watcher = match watcher {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                self.add_notice(format!("Could not watch {}: {error}", dir.display()), cx);
+                return;
+            }
+        };
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                if rx.try_recv().is_ok() && this.update(cx, Root::reload_if_changed).is_err() {
+                    break;
+                }
+            }
+        });
+        self.content_watch = Some((watcher, task));
     }
 
     // ----- state accessors (used by children) -----
@@ -139,11 +195,7 @@ impl Root {
     fn project_name(&self) -> String {
         self.site
             .as_ref()
-            .and_then(|s| {
-                s.root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-            })
+            .and_then(|s| s.root.file_name().map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| "No site".to_string())
     }
 
@@ -203,6 +255,69 @@ impl Root {
 
     // ----- mutations (called from child event handlers) -----
 
+    fn choose_project(&mut self, cx: &mut Context<Self>) {
+        if self.project_picker.is_some() {
+            return;
+        }
+        let response = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Hugo Project".into()),
+        });
+        self.project_picker = Some(cx.spawn(async move |this, cx| {
+            let response = response.await;
+            let _ = this.update(cx, |root, cx| {
+                root.project_picker = None;
+                match response {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            root.open_project(path, cx);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        root.add_notice(format!("Could not open the project picker: {error}"), cx);
+                    }
+                    Ok(Ok(None)) => {}
+                    Err(_) => {
+                        root.add_notice("The project picker did not return a result.".into(), cx)
+                    }
+                }
+            });
+        }));
+    }
+
+    fn open_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(site) = detect_project(path) else {
+            self.add_notice(format!("No Hugo project found in {}.", path.display()), cx);
+            return;
+        };
+        if self
+            .site
+            .as_ref()
+            .is_some_and(|current| current.root == site.root)
+            || !self.flush_pending_save(cx)
+        {
+            return;
+        }
+        self.stop_project_tasks();
+        self.site = Some(site);
+        self.selected = None;
+        self.drafts_only = false;
+        self.drawer_open = false;
+        self.sidebar_visible = true;
+        self.notices.clear();
+        self.sidebar
+            .update(cx, |sidebar, _| sidebar.clear_expanded_folders());
+        self.refresh_files();
+        self.editor.update(cx, Editor::clear_document);
+        if let Some(first) = self.files.first() {
+            self.load_document(first.path.clone(), cx);
+        }
+        self.watch_content(cx);
+        cx.notify();
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
         cx.notify();
@@ -239,38 +354,132 @@ impl Root {
     }
 
     fn server_running(&self) -> bool {
-        self.server.is_some()
+        self.preview
+            .as_ref()
+            .is_some_and(|preview| preview.server.is_some())
+    }
+
+    fn preview_starting(&self) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|preview| preview.server.is_none())
     }
 
     /// Eye icon: start `hugo server -D` on first click, then open the
     /// live URL in the system browser (ADR-003). Start failures surface
     /// as a dismissible notice instead of failing silently.
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
-        if self.server.is_none() {
-            let site = self.site.clone();
-            match site {
-                Some(site) => match HugoServer::start(&site.root) {
+        if self.preview_starting() {
+            return;
+        }
+        if self.check_preview(cx)
+            && let Some(preview) = &self.preview
+            && let Some(server) = &preview.server
+        {
+            Self::open_preview_url(server.url.clone(), preview.cancelled.clone(), cx);
+            return;
+        }
+        let Some(site_root) = self.site.as_ref().map(|site| site.root.clone()) else {
+            self.add_notice("Open a Hugo project to start Live Preview.".into(), cx);
+            return;
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task_token = cancelled.clone();
+        self.pending_preview_cleanup
+            .retain(|worker| worker.try_recv() == Err(TryRecvError::Empty));
+        // The channel closes when the background worker has finished startup
+        // or reaped its cancelled child, including when its task is dropped.
+        let (cleanup, worker) = mpsc::channel();
+        self.pending_preview_cleanup.push(worker);
+        let task = cx.spawn(async move |this, cx| {
+            let worker_token = task_token.clone();
+            let startup = cx.background_executor().spawn(async move {
+                let _cleanup = cleanup;
+                let result = HugoServer::start(&site_root, &worker_token);
+                if worker_token.load(Ordering::Relaxed) {
+                    return Err("Hugo Live Preview startup was cancelled.".into());
+                }
+                result
+            });
+            let result = startup.await;
+            let ready = this.update(cx, |root, cx| {
+                if task_token.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match result {
                     Ok(server) => {
-                        self.server = Some(server);
+                        let url = server.url.clone();
+                        let Some(preview) = root.preview.as_mut() else {
+                            return false;
+                        };
+                        preview.server = Some(server);
+                        cx.notify();
+                        Self::open_preview_url(url, task_token.clone(), cx);
+                        true
                     }
-                    Err(err) => {
-                        self.add_notice(err, cx);
-                        return;
+                    Err(error) => {
+                        root.preview = None;
+                        root.add_notice(error, cx);
+                        cx.notify();
+                        false
                     }
-                },
-                None => {
-                    self.add_notice(
-                        "No Hugo site open — cannot start Live Preview.".to_string(),
-                        cx,
-                    );
-                    return;
+                }
+            });
+            if !matches!(ready, Ok(true)) {
+                return;
+            }
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if task_token.load(Ordering::Relaxed)
+                    || !this.update(cx, Root::check_preview).unwrap_or(false)
+                {
+                    break;
                 }
             }
-        }
-        if let Some(server) = &self.server {
-            open_browser(&server.url);
-        }
+        });
+        self.preview = Some(Preview {
+            cancelled,
+            server: None,
+            _task: task,
+        });
         cx.notify();
+    }
+
+    fn check_preview(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(server) = self
+            .preview
+            .as_mut()
+            .and_then(|preview| preview.server.as_mut())
+        else {
+            return false;
+        };
+        match server.check_running() {
+            Ok(()) => true,
+            Err(error) => {
+                self.preview = None;
+                self.add_notice(error, cx);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn open_preview_url(url: String, cancelled: Arc<AtomicBool>, cx: &mut Context<Self>) {
+        let worker_token = cancelled.clone();
+        let opening = cx.background_executor().spawn(async move {
+            if worker_token.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            open_browser(&url)
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = opening.await
+                && !cancelled.load(Ordering::Relaxed)
+            {
+                let _ = this.update(cx, |root, cx| root.add_notice(error, cx));
+            }
+        })
+        .detach();
     }
 
     /// Publish button: `draft = false` + immediate save. Refreshes and
@@ -287,14 +496,7 @@ impl Root {
 
     fn refresh_files(&mut self) {
         if let Some(site) = &self.site {
-            let selected = self.selected.clone();
             self.files = scan_content(site);
-            // Drop selection if the file vanished.
-            if let Some(sel) = selected
-                && !self.files.iter().any(|f| f.path == sel)
-            {
-                self.selected = None;
-            }
         }
     }
 
@@ -316,22 +518,18 @@ impl Root {
     }
 
     /// Open a file: load front matter + body into the editor.
-    pub fn open_file(
-        &mut self,
-        path: PathBuf,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_file(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.flush_pending_save(cx) {
             return;
         }
+        self.load_document(path, cx);
+    }
+
+    fn load_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match OpenDoc::load(&path) {
             Ok(doc) => self.set_document(doc, cx),
             Err(err) => {
-                self.add_notice(
-                    format!("Could not open {}: {err}", path.display()),
-                    cx,
-                );
+                self.add_notice(format!("Could not open {}: {err}", path.display()), cx);
             }
         }
     }
@@ -345,28 +543,20 @@ impl Root {
     /// Silent reload when the open file changed on disk and the buffer is
     /// clean. Dirty buffers are never clobbered.
     pub fn reload_if_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_files();
+        cx.notify();
         let Some(sel) = self.selected.clone() else {
             return;
         };
-        let reloaded = self.editor.update(cx, |ed, cx| {
-            if ed.is_dirty() {
-                return false;
+        if self.editor.read(cx).is_dirty() {
+            return;
+        }
+        match OpenDoc::load(&sel) {
+            Ok(doc) if !self.editor.read(cx).matches_disk(&doc) => self.set_document(doc, cx),
+            Ok(_) => {}
+            Err(error) => {
+                self.add_notice(format!("Could not reload {}: {error}", sel.display()), cx);
             }
-            let Ok(doc) = OpenDoc::load(&sel) else {
-                return false;
-            };
-            let same = ed
-                .doc_signature()
-                .is_some_and(|(t, b, f)| t == doc.title && b == doc.body && f == doc.fm.serialize());
-            if same {
-                return false;
-            }
-            ed.open(doc, cx);
-            true
-        });
-        if reloaded {
-            self.refresh_files();
-            cx.notify();
         }
     }
 
@@ -384,36 +574,13 @@ impl Root {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Untitled".to_string());
-        let doc = OpenDoc::blank(&path, &site.root, &title);
+        let mut doc = OpenDoc::blank(&path, &site.root, &title);
         if let Err(err) = doc.save() {
             self.add_notice(format!("Could not create {}: {err}", path.display()), cx);
             return;
         }
         self.refresh_files();
         self.set_document(doc, cx);
-    }
-}
-
-/// Parked file-watcher thread: any `content/` change bumps the channel and
-/// the UI poll loop (see `after_build`) rescans + reloads.
-fn watch_loop(dir: &std::path::Path, tx: std::sync::mpsc::Sender<()>) {
-    use notify::{RecursiveMode, Watcher};
-    let mut watcher = match notify::RecommendedWatcher::new(
-        move |res: Result<notify::Event, notify::Error>| {
-            if res.is_ok() {
-                let _ = tx.send(());
-            }
-        },
-        notify::Config::default(),
-    ) {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-    if watcher.watch(dir, RecursiveMode::Recursive).is_err() {
-        return;
-    }
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
     }
 }
 
@@ -425,6 +592,7 @@ impl Render for Root {
             .size_full()
             .bg(colors.surface)
             .text_color(colors.on_surface)
+            .on_action(cx.listener(|root, _: &OpenProject, _, cx| root.choose_project(cx)))
             .children(self.sidebar_visible.then(|| self.sidebar.clone()))
             .child(
                 div()
@@ -435,6 +603,10 @@ impl Render for Root {
                     .flex_col()
                     .child(self.top_bar.clone())
                     .children(crate::ui::notice::render_notices(self, cx, colors))
+                    .children(self.selected.as_deref().and_then(|path| {
+                        let project_root = self.site.as_ref().map(|site| site.root.as_path());
+                        ui::top_bar::file_breadcrumb(path, project_root, colors)
+                    }))
                     .child(self.editor.clone()),
             )
             .children(self.drawer_open.then(|| self.drawer.clone()))
@@ -450,6 +622,8 @@ fn site_dir_arg() -> PathBuf {
 
 fn bind_shortcuts(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-o", OpenProject, None),
+        KeyBinding::new("ctrl-o", OpenProject, None),
         KeyBinding::new("cmd-s", SaveDoc, Some("Editor")),
         KeyBinding::new("ctrl-s", SaveDoc, Some("Editor")),
         KeyBinding::new("cmd-b", BoldSel, Some("Editor")),
@@ -565,6 +739,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("santuri-{name}-{}", std::process::id()));
             let posts = dir.join("content/posts");
             fs::create_dir_all(&posts).unwrap();
+            fs::write(dir.join("hugo.toml"), "title = \"Test site\"\n").unwrap();
             let first = posts.join("first.md");
             let second = posts.join("second.md");
             fs::write(&first, "First post").unwrap();
@@ -598,6 +773,11 @@ mod tests {
             fs::rename(&self.first, self.first.with_extension("backup")).unwrap();
             fs::create_dir(&self.first).unwrap();
         }
+
+        fn restore_original_file(&self) {
+            fs::remove_dir(&self.first).unwrap();
+            fs::rename(self.first.with_extension("backup"), &self.first).unwrap();
+        }
     }
 
     impl Drop for PostFixture {
@@ -622,13 +802,45 @@ mod tests {
             let editor = root.editor.read(cx);
             assert_eq!(root.selected.as_deref(), Some(first));
             assert!(editor.is_dirty());
-            assert_eq!(editor.doc_signature().unwrap().1, "Pending First post");
+            assert_eq!(editor.document_body(), "Pending First post");
             assert!(
                 root.notices()
                     .iter()
                     .any(|notice| notice.text.starts_with("Could not save"))
             );
         });
+    }
+
+    #[gpui::test]
+    fn breadcrumb_tracks_the_open_filename_with_the_sidebar_hidden(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("open-file-breadcrumb");
+        let nested = fixture.dir.join("content/posts/2026/note.md");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, "+++\ntitle = \"A different display title\"\n+++\nBody").unwrap();
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.open_project(&fixture.dir, cx);
+                root.open_file(fixture.first.clone(), window, cx);
+            });
+        });
+        view.run_until_parked();
+
+        assert!(view.debug_bounds("breadcrumb:content/posts/first.md").is_some());
+
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.toggle_sidebar(cx);
+                root.open_file(nested, window, cx);
+            });
+        });
+        view.run_until_parked();
+
+        assert!(view.debug_bounds("breadcrumb:content/posts/2026/note.md").is_some());
+        assert!(view.debug_bounds("breadcrumb:content/posts/first.md").is_none());
     }
 
     #[gpui::test]
@@ -679,10 +891,89 @@ mod tests {
 
         cx.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
-            assert_eq!(root.read(cx).selected.as_deref(), Some(fixture.second.as_path()));
+            assert_eq!(
+                root.read(cx).selected.as_deref(),
+                Some(fixture.second.as_path())
+            );
         });
         let saved = fs::read_to_string(&fixture.first).unwrap();
         assert!(saved.contains("Pending First post"));
+    }
+
+    #[gpui::test]
+    fn project_picker_saves_the_previous_post_and_opens_the_chosen_site(cx: &mut TestAppContext) {
+        let current = PostFixture::new("choose-project-current");
+        let next = PostFixture::new("choose-project-next");
+        let window = current.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut view);
+
+        let button = view
+            .debug_bounds("open-project")
+            .expect("Open Hugo Project button");
+        view.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            Some(vec![next.dir.clone()])
+        });
+        view.run_until_parked();
+
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let root = root.read(cx);
+            assert_eq!(root.site_ref().unwrap().root, next.dir);
+            assert_eq!(root.selected.as_ref(), Some(&next.first));
+            assert_eq!(root.files.len(), 2);
+        });
+        assert_eq!(
+            OpenDoc::load(&current.first).unwrap().body,
+            "Pending First post"
+        );
+    }
+
+    #[gpui::test]
+    fn project_picker_cancellation_preserves_pending_edits(cx: &mut TestAppContext) {
+        let current = PostFixture::new("cancel-project-dialog");
+        let window = current.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut view);
+
+        let button = view
+            .debug_bounds("open-project")
+            .expect("Open Hugo Project button");
+        view.simulate_click(button.center(), gpui::Modifiers::none());
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        view.run_until_parked();
+
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let root = root.read(cx);
+            assert_eq!(root.selected.as_ref(), Some(&current.first));
+            assert!(root.editor.read(cx).is_dirty());
+        });
+        assert_eq!(fs::read_to_string(&current.first).unwrap(), "First post");
+    }
+
+    #[gpui::test]
+    fn project_picker_keeps_both_edits_when_the_open_file_changed_on_disk(cx: &mut TestAppContext) {
+        let current = PostFixture::new("conflicting-project-current");
+        let next = PostFixture::new("conflicting-project-next");
+        let window = current.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut view);
+        fs::write(&current.first, "Written by another editor").unwrap();
+
+        let button = view.debug_bounds("open-project").unwrap();
+        view.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.simulate_path_prompt_response(|_| Some(vec![next.dir.clone()]));
+        view.run_until_parked();
+
+        assert_pending_post_is_open(&mut view, &current.first);
+        assert_eq!(
+            fs::read_to_string(&current.first).unwrap(),
+            "Written by another editor"
+        );
     }
 
     #[gpui::test]
@@ -723,7 +1014,7 @@ mod tests {
         assert!(!draft_path.exists());
         assert_pending_post_is_open(&mut cx, &fixture.first);
 
-        fs::remove_dir(&fixture.first).unwrap();
+        fixture.restore_original_file();
         cx.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             root.update(cx, |root, cx| root.new_post(window, cx));
@@ -750,7 +1041,7 @@ mod tests {
         assert!(!cx.simulate_close());
         assert_pending_post_is_open(&mut cx, &fixture.first);
 
-        fs::remove_dir(&fixture.first).unwrap();
+        fixture.restore_original_file();
         assert!(cx.simulate_close());
         assert_eq!(
             OpenDoc::load(&fixture.first).unwrap().body,

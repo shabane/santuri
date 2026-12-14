@@ -164,6 +164,18 @@ pub fn hard_break_suffix(source: &str) -> usize {
     }
 }
 
+pub fn is_blank_line(source: &str) -> bool {
+    source.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+}
+
+/// Normal Enter splits top-level prose. Keep indented lines literal because
+/// their indentation may belong to a list item or an indented code block.
+pub fn is_unindented_prose(source: &str) -> bool {
+    !source.is_empty()
+        && !source.starts_with([' ', '\t'])
+        && block_content(source).0 == Block::Text
+}
+
 /// Render a text line and retain the source offsets for a hidden hard break.
 pub fn document_line_view(source: &str, show_markers: bool, has_next: bool) -> LineView {
     let hard_break = if has_next && block_content(source).0 == Block::Text {

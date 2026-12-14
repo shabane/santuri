@@ -100,6 +100,10 @@ impl Sidebar {
         self.root = Some(root);
     }
 
+    pub(crate) fn clear_expanded_folders(&mut self) {
+        self.expanded.clear();
+    }
+
     fn select_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(root) = self.root.clone() {
             root.update(cx, |root, cx| root.open_file(path, window, cx));
@@ -368,7 +372,7 @@ impl Render for Sidebar {
                             .px(px(pt::SM))
                             .label_sm()
                             .text_color(colors.on_variant)
-                            .child("No Hugo site here.\nRun: santuri <site-dir>")
+                            .child("No Hugo project open.")
                     } else if files.is_empty() {
                         div()
                             .id("sidebar-empty")

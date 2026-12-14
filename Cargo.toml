@@ -19,6 +19,7 @@ gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.8", features = ["preserve_order"] }
 serde_yaml = "0.9"
+tempfile = "3"
 walkdir = "2"
 notify = "8"
 # UAX#9 visual ordering for RTL text (same versions gpui itself uses).

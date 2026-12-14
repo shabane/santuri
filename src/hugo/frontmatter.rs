@@ -5,6 +5,8 @@
 //! in place, so theme-specific fields we don't know about survive every
 //! save untouched (ADR-002 "Dynamic Front Matter").
 
+use std::io;
+
 /// Front-matter encoding of one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FmFormat {
@@ -53,19 +55,21 @@ pub struct Frontmatter {
 
 impl Frontmatter {
     /// Parse inner front-matter text (without delimiters).
-    pub fn parse(format: FmFormat, raw: &str) -> Self {
-        match format {
+    pub fn parse(format: FmFormat, raw: &str) -> io::Result<Self> {
+        Ok(match format {
             FmFormat::Toml => Frontmatter {
                 format,
-                toml: raw.parse::<toml::Table>().ok(),
+                toml: Some(raw.parse().map_err(|err| invalid_frontmatter(format, err))?),
                 yaml: None,
             },
             FmFormat::Yaml => Frontmatter {
                 format,
                 toml: None,
-                yaml: serde_yaml::from_str::<serde_yaml::Mapping>(raw).ok(),
+                yaml: Some(
+                    serde_yaml::from_str(raw).map_err(|err| invalid_frontmatter(format, err))?,
+                ),
             },
-        }
+        })
     }
 
     /// Empty front matter for new posts (TOML, Hugo default).
@@ -219,26 +223,34 @@ impl Frontmatter {
     }
 
     /// Serialize with delimiters, e.g. `+++\ntitle = "x"\n+++\n`.
-    pub fn serialize(&self) -> String {
-        match (&self.toml, &self.yaml, self.format) {
-            (Some(t), _, _) => {
-                let inner = toml::to_string(t).unwrap_or_default();
-                format!("+++\n{inner}+++\n")
+    pub fn serialize(&self) -> io::Result<String> {
+        match (&self.toml, &self.yaml) {
+            (Some(t), _) => {
+                let inner =
+                    toml::to_string(t).map_err(|err| invalid_frontmatter(FmFormat::Toml, err))?;
+                Ok(format!("+++\n{inner}+++\n"))
             }
-            (_, Some(m), _) => {
-                let mut inner = serde_yaml::to_string(m).unwrap_or_default();
+            (_, Some(m)) => {
+                let inner = serde_yaml::to_string(m)
+                    .map_err(|err| invalid_frontmatter(FmFormat::Yaml, err))?;
                 // serde_yaml may emit a leading `---`; we add our own.
-                if let Some(stripped) = inner.strip_prefix("---\n") {
-                    inner = stripped.to_owned();
-                }
-                format!("---\n{inner}---\n")
+                let inner = inner.strip_prefix("---\n").unwrap_or(&inner);
+                Ok(format!("---\n{inner}---\n"))
             }
-            _ => match self.format {
-                FmFormat::Toml => "+++\n+++\n".to_string(),
-                FmFormat::Yaml => "---\n---\n".to_string(),
-            },
+            _ => Err(invalid_frontmatter(self.format, "missing table or mapping")),
         }
     }
+}
+
+fn invalid_frontmatter(format: FmFormat, err: impl std::fmt::Display) -> io::Error {
+    let format = match format {
+        FmFormat::Toml => "TOML",
+        FmFormat::Yaml => "YAML",
+    };
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Invalid {format} front matter: {err}"),
+    )
 }
 
 fn toml_value_str(v: &toml::Value) -> String {
@@ -279,10 +291,10 @@ mod tests {
 
     #[test]
     fn unknown_toml_fields_survive_edits() {
-        let mut fm = Frontmatter::parse(FmFormat::Toml, "title = \"A\"\ntheme_opt = 42\n");
+        let mut fm = Frontmatter::parse(FmFormat::Toml, "title = \"A\"\ntheme_opt = 42\n").unwrap();
         fm.set_str("title", "B");
         fm.set_bool("draft", true);
-        let out = fm.serialize();
+        let out = fm.serialize().unwrap();
         assert!(out.contains("title = \"B\""), "{out}");
         assert!(out.contains("theme_opt = 42"), "{out}");
         assert!(out.contains("draft = true"), "{out}");
@@ -290,9 +302,10 @@ mod tests {
 
     #[test]
     fn unknown_yaml_fields_survive_edits() {
-        let mut fm = Frontmatter::parse(FmFormat::Yaml, "title: A\npapermod:\n  showToc: true\n");
+        let mut fm =
+            Frontmatter::parse(FmFormat::Yaml, "title: A\npapermod:\n  showToc: true\n").unwrap();
         fm.set_list("tags", &["x".to_string()]);
-        let out = fm.serialize();
+        let out = fm.serialize().unwrap();
         assert!(out.contains("papermod"), "{out}");
         assert!(out.contains("showToc: true"), "{out}");
         assert!(out.contains("- x"), "{out}");
@@ -300,7 +313,11 @@ mod tests {
 
     #[test]
     fn extra_keys_skips_known_ones() {
-        let fm = Frontmatter::parse(FmFormat::Toml, "title = \"A\"\ndraft = false\ndate = \"2026-01-01\"\n");
+        let fm = Frontmatter::parse(
+            FmFormat::Toml,
+            "title = \"A\"\ndraft = false\ndate = \"2026-01-01\"\n",
+        )
+        .unwrap();
         let extra = fm.extra_keys();
         assert!(extra.iter().any(|(k, _)| k == "date"));
         assert!(!extra.iter().any(|(k, _)| k == "title" || k == "draft"));
@@ -310,9 +327,9 @@ mod tests {
     fn toml_key_order_is_preserved() {
         // `preserve_order` (Cargo.toml): saves must not reshuffle keys.
         let raw = "title = \"A\"\ndate = \"2026-01-01\"\ndraft = false\ntags = []\n";
-        let mut fm = Frontmatter::parse(FmFormat::Toml, raw);
+        let mut fm = Frontmatter::parse(FmFormat::Toml, raw).unwrap();
         fm.set_bool("draft", true);
-        let out = fm.serialize();
+        let out = fm.serialize().unwrap();
         let pos = |key: &str| out.find(key).unwrap();
         assert!(pos("title") < pos("date"), "{out}");
         assert!(pos("date") < pos("draft"), "{out}");

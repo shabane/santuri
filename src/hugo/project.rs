@@ -154,7 +154,9 @@ fn read_title_and_draft(path: &Path) -> (String, bool) {
     let Some(format) = format else {
         return (stem, false);
     };
-    let fm = super::frontmatter::Frontmatter::parse(format, raw);
+    let Ok(fm) = super::frontmatter::Frontmatter::parse(format, raw) else {
+        return (stem, false);
+    };
     let title = fm.get_str("title").unwrap_or_else(|| stem.clone());
     let draft = fm.get_bool("draft").unwrap_or(false);
     (title, draft)
