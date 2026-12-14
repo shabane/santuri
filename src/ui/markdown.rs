@@ -361,15 +361,19 @@ fn inline_view(source: &str) -> LineView {
                     ..SpanStyle::default()
                 };
                 let rs = display.len();
-                for (rel, _) in text.char_indices() {
-                    let ch_len = text[rel..].chars().next().unwrap().len_utf8();
+                let mut chars = text.char_indices().peekable();
+                while let Some((mut rel, mut ch)) = chars.next() {
+                    if ch == '\\' && chars.peek().is_some_and(|(_, next)| next.is_ascii_punctuation()) {
+                        map_src(t_s + rel, display.len(), &mut src_to_disp);
+                        (rel, ch) = chars.next().unwrap();
+                    }
                     map_both(
                         t_s + rel,
                         display.len(),
                         &mut src_to_disp,
                         &mut disp_to_src,
                     );
-                    display.push_str(&text[rel..rel + ch_len]);
+                    display.push(ch);
                 }
                 map_both(t_e, display.len(), &mut src_to_disp, &mut disp_to_src);
                 runs.push(DisplayRun {
@@ -694,6 +698,37 @@ fn try_code(
     Some(end)
 }
 
+/// Build an inline Markdown link while keeping brackets in the text and
+/// parentheses in the URL from ending the link early.
+pub fn format_link(label: &str, address: &str) -> String {
+    let mut link = String::from("[");
+    let mut label = label.chars().peekable();
+    while let Some(ch) = label.next() {
+        if ch == '\\' && let Some(literal) = label.next_if(char::is_ascii_punctuation) {
+            link.push(ch);
+            link.push(literal);
+            continue;
+        }
+        if matches!(ch, '[' | ']' | '\\') {
+            link.push('\\');
+        }
+        link.push(ch);
+    }
+    link.push_str("](");
+    for ch in address.chars() {
+        match ch {
+            ' ' => link.push_str("%20"),
+            '(' | ')' | '\\' | '<' | '>' => {
+                link.push('\\');
+                link.push(ch);
+            }
+            _ => link.push(ch),
+        }
+    }
+    link.push(')');
+    link
+}
+
 /// Scan `[text](url)` starting at `open` (which must be `[`).
 /// Returns `(text_start, text_end, after_paren)`.
 fn scan_bracket_paren(source: &str, open: usize) -> Option<(usize, usize, usize)> {
@@ -701,8 +736,15 @@ fn scan_bracket_paren(source: &str, open: usize) -> Option<(usize, usize, usize)
         return None;
     }
     let text_start = open + 1;
-    let rel_close = source[text_start..].find(']')?;
-    let text_end = text_start + rel_close;
+    let mut label = source[text_start..].char_indices().peekable();
+    let text_end = loop {
+        let (offset, ch) = label.next()?;
+        if ch == '\\' && label.peek().is_some_and(|(_, next)| next.is_ascii_punctuation()) {
+            label.next();
+        } else if ch == ']' {
+            break text_start + offset;
+        }
+    };
     let after_bracket = text_end + 1;
     if !source[after_bracket..].starts_with('(') {
         return None;
@@ -712,7 +754,10 @@ fn scan_bracket_paren(source: &str, open: usize) -> Option<(usize, usize, usize)
     let mut j = url_start;
     while j < source.len() {
         let b = source.as_bytes()[j];
-        if b == b'(' {
+        if b == b'\\' && source.as_bytes().get(j + 1).is_some_and(u8::is_ascii_punctuation) {
+            j += 2;
+            continue;
+        } else if b == b'(' {
             depth += 1;
         } else if b == b')' {
             depth -= 1;
@@ -889,6 +934,16 @@ mod tests {
         let v = line_view("[hello](https://x.y)");
         assert_eq!(v.display, "hello");
         assert!(v.runs[0].style.link);
+    }
+
+    #[test]
+    fn link_preserves_brackets_in_text_and_parentheses_in_the_address() {
+        let link = format_link("راهنما [پیوست]", "https://example.com/a (b)");
+        assert_eq!(link, r"[راهنما \[پیوست\]](https://example.com/a%20\(b\))");
+        let view = line_view(&link);
+        assert_eq!(view.display, "راهنما [پیوست]");
+        assert_eq!(view.runs.len(), 1);
+        assert!(view.runs[0].style.link);
     }
 
     #[test]

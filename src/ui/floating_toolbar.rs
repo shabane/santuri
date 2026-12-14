@@ -10,13 +10,15 @@
 //! the moment the selection collapses.
 
 use gpui::{
-    App, Context, Div, Entity, FontWeight, PathBuilder, Role, canvas, div, point, prelude::*, px,
+    App, ClickEvent, Context, Div, Entity, FontWeight, KeyDownEvent, MouseDownEvent, PathBuilder,
+    Pixels, Point, Role, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, font, pt, radius};
 use crate::ui::editor::Editor;
 use crate::ui::icons;
+use crate::ui::text_field::TextField;
 
 #[derive(Clone, Copy)]
 pub enum Tool {
@@ -53,11 +55,20 @@ fn tool_icon(tool: Tool, colors: Palette) -> gpui::Svg {
 }
 
 /// Apply a toolbar action to the editor's selection (or caret).
-pub fn apply(editor: &Entity<Editor>, tool: Tool, cx: &mut App) {
+fn apply(
+    editor: &Entity<Editor>,
+    tool: Tool,
+    event: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
     editor.update(cx, |editor, cx| match tool {
         Tool::Bold => editor.wrap_selection("**", "**", cx),
         Tool::Italic => editor.wrap_selection("*", "*", cx),
-        Tool::Link => editor.wrap_selection("[", "]()", cx),
+        Tool::Link => {
+            editor.prompt_for_link(event.position, window, cx);
+            cx.stop_propagation();
+        }
         Tool::Code => editor.wrap_selection("`", "`", cx),
         Tool::H1 => editor.toggle_prefix("# ", cx),
         Tool::H2 => editor.toggle_prefix("## ", cx),
@@ -127,12 +138,11 @@ pub fn render_toolbar(editor: &Entity<Editor>, _cx: &mut Context<Editor>, colors
         // Mouse *down*, not click: the chip is removed as soon as the edit
         // applies (selection collapses/format changes), and a re-render
         // between down and up would swallow an `on_click`.
-        row = row.child(btn.on_mouse_down(
-            gpui::MouseButton::Left,
-            move |_: &gpui::MouseDownEvent, _: &mut gpui::Window, cx: &mut App| {
-                apply(&editor_c, tool, cx);
-            },
-        ));
+        row = row.child(
+            btn.on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
+                apply(&editor_c, tool, event, window, cx);
+            }),
+        );
     }
     row.child(
         div()
@@ -160,4 +170,92 @@ pub fn render_toolbar(editor: &Entity<Editor>, _cx: &mut Context<Editor>, colors
                 .h(px(4.0)),
             ),
     )
+}
+
+pub(super) fn render_link_prompt(
+    position: Point<Pixels>,
+    input: &Entity<TextField>,
+    error: Option<&'static str>,
+    window: &Window,
+    cx: &mut Context<Editor>,
+    colors: Palette,
+) -> impl IntoElement {
+    let button = |id: &'static str, text: &'static str| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .rounded(px(radius::SM))
+            .px(px(pt::MD))
+            .py(px(pt::XS))
+            .label_lg()
+            .cursor_pointer()
+            .child(text)
+    };
+    let width = (window.viewport_size().width - px(16.0)).clamp(px(1.0), px(340.0));
+    let panel = div()
+        .id("link-url-popover")
+        .debug_selector(|| "link-url-popover".into())
+        .occlude()
+        .w(width)
+        .flex()
+        .flex_col()
+        .gap(px(pt::SM))
+        .rounded(px(radius::DEFAULT))
+        .border_1()
+        .border_color(colors.outline_variant)
+        .bg(colors.drawer)
+        .shadow_lg()
+        .p(px(pt::MD))
+        .text_color(colors.on_surface)
+        .on_mouse_down_out(cx.listener(|editor, _: &MouseDownEvent, window, cx| {
+            editor.close_link_prompt(window, cx);
+        }))
+        .on_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "enter" => editor.confirm_link(window, cx),
+                "escape" => editor.close_link_prompt(window, cx),
+                _ => return,
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        }))
+        .child(div().title_md().child("Link URL"))
+        .child(input.clone())
+        .children(error.map(|message| {
+            div()
+                .id("link-error")
+                .role(Role::Alert)
+                .label_sm()
+                .child(message)
+        }))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(pt::SM))
+                .child(
+                    button("cancel-link", "Cancel")
+                        .text_color(colors.on_variant)
+                        .hover(|style| style.bg(colors.container))
+                        .on_click(cx.listener(|editor, _: &ClickEvent, window, cx| {
+                            editor.close_link_prompt(window, cx);
+                        })),
+                )
+                .child(
+                    button("apply-link", "Apply")
+                        .debug_selector(|| "apply-link".into())
+                        .bg(colors.primary)
+                        .text_color(colors.on_primary)
+                        .on_click(cx.listener(|editor, _: &ClickEvent, window, cx| {
+                            editor.confirm_link(window, cx);
+                        })),
+                ),
+        );
+    deferred(
+        anchored()
+            .position(point(position.x, position.y + px(pt::SM)))
+            .snap_to_window_with_margin(px(pt::SM))
+            .child(panel),
+    )
+    .with_priority(2)
 }

@@ -20,7 +20,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Div, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, ImageSource, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     SharedString, ShapedLine, Stateful, Style, TextRun, UTF16Selection, Window, div, fill, img,
     point, prelude::*, px, relative, size, ObjectFit, Resource,
 };
@@ -35,6 +35,7 @@ use super::italic::ItalicGlyphs;
 use super::{
     bidi, floating_toolbar, inline_inserter,
     markdown::{self, Block, LineKind, LineView},
+    text_field::TextField,
 };
 
 /// Debounce from ADR-004.
@@ -120,6 +121,13 @@ struct Snap {
     fm: Frontmatter,
 }
 
+struct LinkPrompt {
+    position: Point<Pixels>,
+    selection: (Pos, Pos),
+    input: Entity<TextField>,
+    error: Option<&'static str>,
+}
+
 pub struct Editor {
     root: Option<Entity<Root>>,
     focus: FocusHandle,
@@ -147,6 +155,7 @@ pub struct Editor {
     show_markdown: bool,
     /// Expanded (`×/img/code/…`) vs collapsed (`+`) block inserter (Phase 4).
     inserter_open: bool,
+    link_prompt: Option<LinkPrompt>,
     /// Per-row hit-test geometry, stored by `BodyRow::paint` and read by
     /// the row mouse handlers (pattern from GPUI's `input` example).
     /// The `VisualRow` tiles the row left→right in paint order, so clicks
@@ -198,6 +207,7 @@ impl Editor {
             focus_needed: false,
             show_markdown: false,
             inserter_open: false,
+            link_prompt: None,
             row_geoms: HashMap::new(),
             dragging: false,
             content_rev: 0,
@@ -216,6 +226,7 @@ impl Editor {
 
     /// Load a document (called by `Root::open_file`).
     pub fn open(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
+        self.link_prompt = None;
         let mut lines: Vec<String> = doc.body.lines().map(str::to_string).collect();
         if doc.body.ends_with('\n')
             && lines.last().is_some_and(|line| {
@@ -536,6 +547,70 @@ impl Editor {
             let (l, c) = self.cursor;
             self.cursor = (l, c.saturating_sub(after.chars().count()));
         }
+        self.after_edit(cx);
+    }
+
+    pub(super) fn prompt_for_link(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) = self.norm_range() else {
+            return;
+        };
+        let row_bottom = self.toolbar_anchor().and_then(|(line, row)| {
+            let (_, _, rows) = self.wrap_cache.as_ref()?;
+            let byte_start = rows.get(line)?.get(row?)?.0;
+            let (bounds, _) = self.row_geoms.get(&RowKey::Body { line, byte_start })?;
+            Some(bounds.bottom())
+        });
+        let input = cx.new(|cx| TextField::new("link-url", false, cx));
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.link_prompt = Some(LinkPrompt {
+            position: point(position.x, row_bottom.unwrap_or(position.y)),
+            selection,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_link_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link_prompt.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = &mut self.link_prompt else {
+            return;
+        };
+        let address = prompt.input.read(cx).text().trim();
+        let ((line, start), (last_line, end)) = prompt.selection;
+        let error = if address.is_empty() || address.chars().any(char::is_control) {
+            Some("Enter a link URL.")
+        } else if line != last_line || markdown::line_kinds(&self.lines)[line] != LineKind::Text {
+            Some("Select text on one line outside a code block.")
+        } else if markdown::parse_image_block(&self.lines[line]).is_some() {
+            Some("Select text to link.")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            prompt.error = Some(error);
+            cx.notify();
+            return;
+        }
+        let source = &self.lines[line];
+        let range = byte_col(source, start)..byte_col(source, end);
+        let replacement = markdown::format_link(&source[range.clone()], address);
+        self.checkpoint(OpKind::Structural);
+        self.lines[line].replace_range(range, &replacement);
+        self.anchor = None;
+        self.set_position((line, start + replacement.chars().count()));
+        self.close_link_prompt(window, cx);
         self.after_edit(cx);
     }
 
@@ -1586,6 +1661,7 @@ impl Editor {
             cx.notify();
             return;
         }
+        self.link_prompt = None;
         self.dirty = true;
         self.caret_affinity = None;
         self.vertical_x = None;
@@ -2659,7 +2735,7 @@ impl Render for Editor {
         // chip appears just above the selected text instead of docked at
         // the top of the page. Image lines have no wrap rows (None).
         // Computed from this frame's caches, so it never goes stale.
-        let toolbar_target = self.toolbar_anchor();
+        let toolbar_target = self.link_prompt.is_none().then(|| self.toolbar_anchor()).flatten();
 
         // Shape once per logical line for wrapping (paint re-shapes rows).
         let mut col = div()
@@ -2900,21 +2976,35 @@ impl Render for Editor {
             .id("editor-scroll")
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .key_context("Editor")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::handle_key))
-            .on_action(cx.listener(Self::do_save))
-            .on_action(cx.listener(Self::do_bold))
-            .on_action(cx.listener(Self::do_italic))
-            .on_action(cx.listener(Self::do_select_all))
-            .on_action(cx.listener(Self::do_copy))
-            .on_action(cx.listener(Self::do_cut))
-            .on_action(cx.listener(Self::do_paste))
-            .on_action(cx.listener(Self::do_undo))
-            .on_action(cx.listener(Self::do_redo))
-            .on_action(cx.listener(Self::do_toggle_markdown))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::focus_me))
+            // While the URL field owns focus, keys and paste belong to it.
+            .when(self.link_prompt.is_none(), |canvas| {
+                canvas
+                    .key_context("Editor")
+                    .on_key_down(cx.listener(Self::handle_key))
+                    .on_action(cx.listener(Self::do_save))
+                    .on_action(cx.listener(Self::do_bold))
+                    .on_action(cx.listener(Self::do_italic))
+                    .on_action(cx.listener(Self::do_select_all))
+                    .on_action(cx.listener(Self::do_copy))
+                    .on_action(cx.listener(Self::do_cut))
+                    .on_action(cx.listener(Self::do_paste))
+                    .on_action(cx.listener(Self::do_undo))
+                    .on_action(cx.listener(Self::do_redo))
+                    .on_action(cx.listener(Self::do_toggle_markdown))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::focus_me))
+            })
             .child(col)
+            .children(self.link_prompt.as_ref().map(|prompt| {
+                floating_toolbar::render_link_prompt(
+                    prompt.position,
+                    &prompt.input,
+                    prompt.error,
+                    window,
+                    cx,
+                    colors,
+                )
+            }))
     }
 }
 
@@ -4443,6 +4533,80 @@ mod ui_key_tests {
         assert_eq!(line, "hello **world**");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn link_button_waits_for_a_url_and_cancel_keeps_the_selection(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_doc(dir.path(), "post.md", "سلام gpui دنیا");
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor.anchor = Some((0, 5));
+            editor.cursor = (0, 9);
+            editor
+        });
+        let view = editor.clone();
+        let window = cx.update(|cx| cx.open_window(gpui::WindowOptions::default(), move |_, _| view))
+            .await.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let click_link = |cx: &mut VisualTestContext| {
+            let link = cx.debug_bounds("tool-2").expect("link toolbar button");
+            cx.simulate_click(link.center(), gpui::Modifiers::none());
+            assert!(cx.debug_bounds("link-url-popover").is_some());
+        };
+        click_link(&mut cx);
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.document_body()), "سلام gpui دنیا");
+        cx.simulate_input("https://github.com/zed-indust");
+        let word_backspace = if cfg!(target_os = "macos") {
+            "alt-backspace"
+        } else {
+            "ctrl-backspace"
+        };
+        let field_text = |cx: &VisualTestContext| {
+            editor.read_with(cx, |ed, app| {
+                ed.link_prompt.as_ref().unwrap().input.read(app).text().to_string()
+            })
+        };
+        cx.simulate_keystrokes(word_backspace);
+        assert_eq!(field_text(&cx), "https://github.com/zed-");
+        let select_all = if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" };
+        let select_word = if cfg!(target_os = "macos") { "alt-shift-left" } else { "ctrl-shift-left" };
+        let cut = if cfg!(target_os = "macos") { "cmd-x" } else { "ctrl-x" };
+        cx.simulate_keystrokes("left");
+        cx.simulate_keystrokes(select_word);
+        cx.simulate_keystrokes(cut);
+        assert_eq!(field_text(&cx), "https://github.com/-");
+        let clipboard = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(clipboard.as_deref(), Some("zed"));
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("https://unused.test");
+        assert_eq!(field_text(&cx), "https://unused.test");
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("link-url-popover").is_none());
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.selected_text()), "gpui");
+        assert!(!editor.read_with(&cx, |ed, _| ed.is_dirty()));
+
+        click_link(&mut cx);
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("link-url-popover").is_some());
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("https://www.gpui.rs".into())));
+        let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
+        cx.simulate_input("old address");
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes(paste);
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.document_body()), "سلام gpui دنیا");
+        let apply = cx.debug_bounds("apply-link").expect("Apply link button");
+        cx.simulate_click(apply.center(), gpui::Modifiers::none());
+        assert!(cx.debug_bounds("link-url-popover").is_none());
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.document_body()),
+            "سلام [gpui](https://www.gpui.rs) دنیا"
+        );
+        assert!(editor.read_with(&cx, |ed, _| ed.line_view(0).unwrap().runs.iter().any(|r| r.style.link)));
     }
 
     #[gpui::test]

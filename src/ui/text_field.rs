@@ -1,18 +1,14 @@
-//! Single-line text field used by the Phase-5 settings drawer.
-//!
-//! Printable characters, backspace/delete, arrows, home/end, mouse
-//! click/drag positioning, plus IME composition via `EntityInputHandler`.
-//! Every mutation fires an `on_edit` callback carrying the new full text;
-//! the owner (drawer) writes it into front matter.
+//! Editable text field for settings and editor popovers.
 
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, Div, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyDownEvent,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ShapedLine,
-    Stateful, Style, TextRun, UTF16Selection, Window, div, fill, point, prelude::*, px, relative,
-    size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, ShapedLine, Stateful, Style, TextRun, UTF16Selection, Window, div, fill, point,
+    prelude::*, px, relative, size,
 };
 
 use super::bidi;
@@ -30,7 +26,9 @@ pub struct TextField {
     tag_icon: bool,
     focus: FocusHandle,
     text: String,
+    // Byte offsets at UTF-8 boundaries. The anchor stays fixed while extending selection.
     cursor: usize,
+    anchor: Option<usize>,
     placeholder: String,
     on_edit: Option<EditCallback>,
     marked: Option<Range<usize>>,
@@ -48,6 +46,7 @@ impl TextField {
             focus: cx.focus_handle(),
             text: String::new(),
             cursor: 0,
+            anchor: None,
             placeholder: String::new(),
             on_edit: None,
             marked: None,
@@ -79,9 +78,12 @@ impl TextField {
     /// External resync (file switch). No notify — caller already rendering.
     pub fn set_text(&mut self, text: &str) {
         if self.text != text {
+            let column = self.text[..self.cursor].chars().count();
+            self.cursor = split_at(text, column).0.len();
             self.text = text.to_string();
-            self.cursor = self.cursor.min(self.text.chars().count());
+            self.anchor = None;
             self.marked = None;
+            self.geometry.clear();
         }
     }
 
@@ -91,128 +93,217 @@ impl TextField {
         }
     }
 
-    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn selection(&self) -> Range<usize> {
+        let anchor = self.anchor.unwrap_or(self.cursor);
+        anchor.min(self.cursor)..anchor.max(self.cursor)
+    }
+
+    fn edit(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        self.cursor = range.start + text.len();
+        self.text.replace_range(range, text);
+        self.anchor = None;
         self.marked = None;
         self.emit(window, cx);
         cx.notify();
     }
 
-    fn handle_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if ev.is_held {
-            return;
+    fn move_caret(&mut self, cursor: usize, extend: bool, cx: &mut Context<Self>) {
+        self.anchor = if extend {
+            Some(self.anchor.unwrap_or(self.cursor))
+        } else {
+            None
+        };
+        self.cursor = cursor;
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn adjacent_boundary(&self, forward: bool, word: bool) -> usize {
+        if word {
+            let words = self.text.unicode_word_indices();
+            if forward {
+                words
+                    .map(|(start, word)| start + word.len())
+                    .find(|&end| end > self.cursor)
+                    .unwrap_or(self.text.len())
+            } else {
+                words
+                    .take_while(|(start, _)| *start < self.cursor)
+                    .last()
+                    .map_or(0, |(start, _)| start)
+            }
+        } else {
+            let graphemes = self.text.grapheme_indices(true);
+            if forward {
+                graphemes
+                    .map(|(start, grapheme)| start + grapheme.len())
+                    .find(|&end| end > self.cursor)
+                    .unwrap_or(self.text.len())
+            } else {
+                graphemes
+                    .take_while(|(start, _)| *start < self.cursor)
+                    .last()
+                    .map_or(0, |(start, _)| start)
+            }
         }
+    }
+
+    fn handle_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        // Text itself arrives ONLY through `EntityInputHandler` (see below):
-        // inserting `key_char` here too would type every character twice.
-        // This handler covers clipboard paste, navigation and deletion.
-        if ks.modifiers.platform || ks.modifiers.control {
-            // Clipboard paste (newline-stripped, like IME text).
-            if ks.key.as_str() == "v" {
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+        let mac = cfg!(target_os = "macos");
+        let primary = !mods.alt && (mods.platform || mods.control);
+        let word = !mods.platform
+            && if mac {
+                mods.alt || mods.control
+            } else {
+                mods.control && !mods.alt
+            };
+        let selection = self.selection();
+
+        // Printable input and IME commits go through EntityInputHandler.
+        match key {
+            "a" if primary => {
+                self.anchor = Some(0);
+                self.cursor = self.text.len();
+                self.marked = None;
+                cx.notify();
+            }
+            "c" | "x" if primary => {
+                if !selection.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.text[selection.clone()].to_owned(),
+                    ));
+                    if key == "x" {
+                        self.edit(selection, "", window, cx);
+                    }
+                }
+            }
+            "v" if primary => {
                 let text = cx
                     .read_from_clipboard()
                     .and_then(|item| item.text())
                     .unwrap_or_default()
                     .replace(['\r', '\n'], "");
                 if !text.is_empty() {
-                    let (pre, post) = split_at(&self.text, self.cursor);
-                    self.text = format!("{pre}{text}{post}");
-                    self.cursor += text.chars().count();
-                    self.edit(window, cx);
+                    self.edit(selection, &text, window, cx);
                 }
             }
-            return;
-        }
-        if ks.modifiers.alt {
-            return;
-        }
-        match ks.key.as_str() {
-            "backspace" => {
-                if self.cursor > 0 {
-                    let (pre, post) = split_at(&self.text, self.cursor);
-                    let mut chars: Vec<char> = pre.chars().collect();
-                    chars.pop();
-                    self.text = format!("{}{}", chars.into_iter().collect::<String>(), post);
-                    self.cursor -= 1;
-                    self.edit(window, cx);
-                }
+            "left" | "right" | "home" | "end" if !mods.alt || word => {
+                let cursor = match key {
+                    "home" => 0,
+                    "end" => self.text.len(),
+                    _ => {
+                        let forward = (key == "right") != is_rtl_line(&self.text);
+                        if mac && mods.platform {
+                            if forward { self.text.len() } else { 0 }
+                        } else if !mods.shift && !word && !selection.is_empty() {
+                            if forward {
+                                selection.end
+                            } else {
+                                selection.start
+                            }
+                        } else {
+                            self.adjacent_boundary(forward, word)
+                        }
+                    }
+                };
+                self.move_caret(cursor, mods.shift, cx);
             }
-            "delete" => {
-                let (pre, post) = split_at(&self.text, self.cursor);
-                let mut chars = post.chars();
-                if chars.next().is_some() {
-                    self.text = format!("{pre}{}", chars.collect::<String>());
-                    self.edit(window, cx);
-                }
-            }
-            // Mirrored on RTL text so the caret follows visual direction.
-            "left" => {
-                if super::editor::is_rtl_line(&self.text) {
-                    self.cursor = (self.cursor + 1).min(self.text.chars().count());
+            "backspace" | "delete" if !mods.alt || word => {
+                let range = if selection.is_empty() {
+                    let forward = key == "delete";
+                    let other = self.adjacent_boundary(forward, word);
+                    self.cursor.min(other)..self.cursor.max(other)
                 } else {
-                    self.cursor = self.cursor.saturating_sub(1);
-                }
-                self.marked = None;
-                cx.notify();
+                    selection
+                };
+                self.edit(range, "", window, cx);
             }
-            "right" => {
-                if super::editor::is_rtl_line(&self.text) {
-                    self.cursor = self.cursor.saturating_sub(1);
-                } else {
-                    self.cursor = (self.cursor + 1).min(self.text.chars().count());
-                }
-                self.marked = None;
-                cx.notify();
-            }
-            // Home/End are logical (line start/end); visual side follows
-            // automatically from RTL alignment. Only ←/→ mirror.
-            "home" => {
-                self.cursor = 0;
-                self.marked = None;
-                cx.notify();
-            }
-            "end" => {
-                self.cursor = self.text.chars().count();
-                self.marked = None;
-                cx.notify();
-            }
-            // Intentionally no catch-all: unhandled keys (incl. printable
-            // characters) are left for the input method.
-            _ => {}
+            _ => return,
         }
+        window.prevent_default();
+        cx.stop_propagation();
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        let Some(byte) = self.byte_at_point(ev.position, ev.click_count == 2) else {
+            return;
+        };
+        if ev.click_count == 2
+            && !ev.modifiers.shift
+            && let Some((start, segment)) = self
+                .text
+                .split_word_bound_indices()
+                .find(|(start, segment)| (*start..*start + segment.len()).contains(&byte))
+        {
+            self.anchor = Some(start);
+            self.cursor = start + segment.len();
+            self.marked = None;
+            self.dragging = false;
+            cx.notify();
+            return;
+        }
+        self.move_caret(byte, ev.modifiers.shift, cx);
         self.dragging = true;
-        self.move_to(ev.position, cx);
     }
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging {
-            self.move_to(ev.position, cx);
+        if self.dragging
+            && ev.pressed_button == Some(MouseButton::Left)
+            && let Some(byte) = self.byte_at_point(ev.position, false)
+        {
+            self.move_caret(byte, true, cx);
         }
     }
 
-    fn mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging {
-            self.dragging = false;
-            cx.notify();
-        }
+    fn mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.dragging = false;
     }
 
-    fn move_to(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    fn byte_at_point(&self, position: gpui::Point<Pixels>, inside: bool) -> Option<usize> {
         let row = self
             .geometry
             .iter()
             .find(|row| row.bounds.bottom() > position.y)
-            .or_else(|| self.geometry.last());
-        if let Some(row) = row {
-            let local = position.x - row.origin_x();
-            let byte = row.start + bidi::byte_for_x(&row.visual, local, false);
-            self.cursor = self.text[..byte.min(self.text.len())].chars().count();
-            self.marked = None;
-            cx.notify();
+            .or_else(|| self.geometry.last())?;
+        let local = position.x - row.origin_x();
+        let byte = if inside {
+            row.visual
+                .pieces
+                .iter()
+                .find(|piece| local >= piece.x && local < piece.x + piece.width)
+                .map(|piece| piece.byte_range.start)
+        } else {
+            None
+        };
+        let byte = byte.unwrap_or_else(|| bidi::byte_for_x(&row.visual, local, false));
+        // Geometry can still refer to the previous frame after an input event.
+        let mut byte = (row.start + byte).min(self.text.len());
+        while !self.text.is_char_boundary(byte) {
+            byte -= 1;
         }
+        Some(byte)
+    }
+
+    fn replacement_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
+        range_utf16
+            .map(|range| {
+                utf16_to_byte(&self.text, range.start)..utf16_to_byte(&self.text, range.end)
+            })
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selection())
     }
 
     /// Rendered by the owner as a child entity (has its own focus + keys).
@@ -307,12 +398,11 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        // Cursor-only model (no selection): report the caret.
-        let b = super::editor::split_at(&self.text, self.cursor).0.len();
-        let u = byte_to_utf16(&self.text, b);
+        let selection = self.selection();
         Some(UTF16Selection {
-            range: u..u,
-            reversed: false,
+            range: byte_to_utf16(&self.text, selection.start)
+                ..byte_to_utf16(&self.text, selection.end),
+            reversed: self.anchor.is_some_and(|anchor| anchor > self.cursor),
         })
     }
 
@@ -322,10 +412,9 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let len = utf16_len(&self.text);
-        let e = range_utf16.end.min(len);
-        let b = utf16_to_byte(&self.text, e);
-        self.cursor = self.text[..b].chars().count();
+        let start = utf16_to_byte(&self.text, range_utf16.start);
+        self.cursor = utf16_to_byte(&self.text, range_utf16.end);
+        self.anchor = (start != self.cursor).then_some(start);
         cx.notify();
     }
 
@@ -360,28 +449,9 @@ impl EntityInputHandler for TextField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let len = utf16_len(&self.text);
-        let (sb, eb) = match range_utf16 {
-            Some(r) => (
-                utf16_to_byte(&self.text, r.start.min(len)),
-                utf16_to_byte(&self.text, r.end.min(len)),
-            ),
-            None => self
-                .marked
-                .clone()
-                .map(|r| (r.start, r.end))
-                .unwrap_or_else(|| {
-                    let b = super::editor::split_at(&self.text, self.cursor).0.len();
-                    (b, b)
-                }),
-        };
-        // IME text is single-line: strip newlines like typed text does.
-        let new_text: String = new_text.chars().filter(|c| *c != '\n').collect();
-        self.text = format!("{}{}{}", &self.text[..sb], new_text, &self.text[eb..]);
-        self.cursor = self.text[..sb + new_text.len()].chars().count();
-        self.marked = None;
-        self.emit(window, cx);
-        cx.notify();
+        let range = self.replacement_range(range_utf16);
+        let new_text = new_text.replace(['\r', '\n'], "");
+        self.edit(range, &new_text, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -392,37 +462,18 @@ impl EntityInputHandler for TextField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let len = utf16_len(&self.text);
-        let (sb, eb) = match range_utf16 {
-            Some(r) => (
-                utf16_to_byte(&self.text, r.start.min(len)),
-                utf16_to_byte(&self.text, r.end.min(len)),
-            ),
-            None => self
-                .marked
-                .clone()
-                .map(|r| (r.start, r.end))
-                .unwrap_or_else(|| {
-                    let b = super::editor::split_at(&self.text, self.cursor).0.len();
-                    (b, b)
-                }),
-        };
-        let new_text: String = new_text.chars().filter(|c| *c != '\n').collect();
-        self.text = format!("{}{}{}", &self.text[..sb], new_text, &self.text[eb..]);
-        if !new_text.is_empty() {
-            self.marked = Some(sb..sb + new_text.len());
+        let range = self.replacement_range(range_utf16);
+        let start = range.start;
+        let new_text = new_text.replace(['\r', '\n'], "");
+        let end = start + new_text.len();
+        self.text.replace_range(range, &new_text);
+        self.marked = (start != end).then_some(start..end);
+        if let Some(selection) = new_selected_range_utf16 {
+            self.set_selected_text_range(selection, window, cx);
         } else {
-            self.marked = None;
+            self.cursor = end;
+            self.anchor = None;
         }
-        let inserted_u16 = new_text.encode_utf16().count();
-        let base = byte_to_utf16(&self.text, sb);
-        let new_len = utf16_len(&self.text);
-        let sel = new_selected_range_utf16
-            .map(|r| r.start)
-            .unwrap_or(base + inserted_u16)
-            .min(new_len);
-        let sc_b = utf16_to_byte(&self.text, sel);
-        self.cursor = self.text[..sc_b].chars().count();
         self.emit(window, cx);
         cx.notify();
     }
@@ -439,11 +490,12 @@ impl EntityInputHandler for TextField {
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<Pixels>,
+        point: gpui::Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        self.byte_at_point(point, false)
+            .map(|byte| byte_to_utf16(&self.text, byte))
     }
 }
 
@@ -458,17 +510,12 @@ struct FieldGeometry {
     bounds: Bounds<Pixels>,
     visual: bidi::VisualRow,
     start: usize,
-    rtl: bool,
+    offset: Pixels,
 }
 
 impl FieldGeometry {
     fn origin_x(&self) -> Pixels {
-        self.bounds.left()
-            + if self.rtl {
-                (self.bounds.size.width - self.visual.width).max(px(0.0))
-            } else {
-                px(0.0)
-            }
+        self.bounds.left() + self.offset
     }
 }
 
@@ -477,6 +524,7 @@ struct FieldPaint {
     pieces: Vec<ShapedLine>,
     raw: Option<ShapedLine>,
     cursor_x: Option<Pixels>,
+    selection: Vec<(Pixels, Pixels)>,
 }
 
 impl Element for FieldRow {
@@ -568,7 +616,8 @@ impl Element for FieldRow {
         } else {
             vec![(0, text.len())]
         };
-        let byte = split_at(&text, field.cursor).0.len();
+        let byte = field.cursor;
+        let selection = field.selection();
         let active = rows
             .partition_point(|(start, _)| *start <= byte)
             .saturating_sub(1);
@@ -584,8 +633,24 @@ impl Element for FieldRow {
                     shape(start, end)
                 };
                 let paint = bidi::shaped_visual_pieces_in_paragraph(&shaped, Some(rtl));
+                let cursor_x = (index == active).then(|| bidi::caret_x(&paint.vrow, byte - start));
+                let gap = bounds.size.width - paint.vrow.width;
+                let mut offset = if rtl { gap.max(px(0.0)) } else { px(0.0) };
+                if field.visible_rows == 1
+                    && gap < px(0.0)
+                    && let Some(x) = cursor_x
+                {
+                    let right = (bounds.size.width - px(2.0)).max(px(0.0));
+                    let left_limit = right - paint.vrow.width;
+                    let initial = if rtl { left_limit } else { px(0.0) };
+                    let previous = field.geometry.first().map_or(initial, |row| row.offset);
+                    offset = previous.clamp(left_limit, px(0.0)).min(right - x).max(-x);
+                }
+                let selection_start = selection.start.clamp(start, end) - start;
+                let selection_end = selection.end.clamp(start, end) - start;
                 FieldPaint {
-                    cursor_x: (index == active).then(|| bidi::caret_x(&paint.vrow, byte - start)),
+                    cursor_x,
+                    selection: bidi::selection_quads(&paint.vrow, selection_start, selection_end),
                     geometry: FieldGeometry {
                         bounds: Bounds::new(
                             point(
@@ -596,7 +661,7 @@ impl Element for FieldRow {
                         ),
                         visual: paint.vrow,
                         start,
-                        rtl,
+                        offset,
                     },
                     pieces: paint.pieces,
                     raw: paint.raw,
@@ -618,6 +683,7 @@ impl Element for FieldRow {
         let focus = self.field.read(cx).focus.clone();
         let focused = focus.is_focused(window);
         let line_height = window.line_height();
+        let colors = Palette::for_window(window);
         self.field.update(cx, |field, _| {
             field.geometry = prepaint.iter().map(|row| row.geometry.clone()).collect();
         });
@@ -625,31 +691,54 @@ impl Element for FieldRow {
             let geometry = &paint.geometry;
             let x = geometry.origin_x();
             let y = geometry.bounds.top();
-            let pieces = geometry
-                .visual
-                .pieces
-                .iter()
-                .zip(paint.pieces.iter())
-                .map(|(piece, shaped)| (piece.x, shaped));
-            let whole = paint.raw.iter().map(|line| (px(0.0), line));
-            for (offset, shaped) in whole.chain(pieces) {
-                let _ = shaped.paint(
-                    point(x + offset, y),
-                    line_height,
-                    gpui::TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-            if focused && let Some(cursor_x) = paint.cursor_x {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(x + cursor_x, y + px(2.0)),
-                        size(px(2.0), line_height - px(4.0)),
-                    ),
-                    Palette::for_window(window).on_surface,
-                ));
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: geometry.bounds,
+                }),
+                |window| {
+                    if focused {
+                        for &(left, right) in &paint.selection {
+                            window.paint_quad(fill(
+                                Bounds::new(point(x + left, y), size(right - left, line_height)),
+                                colors.selection,
+                            ));
+                        }
+                    }
+                    let pieces = geometry
+                        .visual
+                        .pieces
+                        .iter()
+                        .zip(paint.pieces.iter())
+                        .map(|(piece, shaped)| (piece.x, shaped));
+                    let whole = paint.raw.iter().map(|line| (px(0.0), line));
+                    for (offset, shaped) in whole.chain(pieces) {
+                        let _ = shaped.paint(
+                            point(x + offset, y),
+                            line_height,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    if focused
+                        && let Some(cursor_x) = paint.cursor_x
+                        && paint.selection.is_empty()
+                    {
+                        let left = geometry.bounds.left();
+                        let right = (geometry.bounds.right() - px(2.0)).max(left);
+                        let caret = (x + cursor_x).clamp(left, right);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(caret, y + px(2.0)),
+                                size(px(2.0), line_height - px(4.0)),
+                            ),
+                            colors.on_surface,
+                        ));
+                    }
+                },
+            );
+            if focused && paint.cursor_x.is_some() {
                 window.handle_input(
                     &focus,
                     ElementInputHandler::new(geometry.bounds, self.field.clone()),
