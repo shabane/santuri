@@ -7,6 +7,7 @@ pub mod editor;
 pub mod floating_toolbar;
 pub mod icons;
 pub mod inline_inserter;
+pub(crate) mod italic;
 pub mod markdown;
 pub mod notice;
 pub mod settings_drawer;

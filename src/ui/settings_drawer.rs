@@ -8,10 +8,14 @@
 //! through `Editor::set_fm_field` (unknown keys untouched). Triggered by
 //! the sliders icon; rendered by `Root` when `drawer_open`.
 
-use gpui::{ClickEvent, Context, Entity, IntoElement, PathPromptOptions, Role, Window, div, prelude::*, px};
+use gpui::{
+    ClickEvent, Context, Div, Entity, IntoElement, PathPromptOptions, Role, Window, div,
+    prelude::*, px,
+};
 
 use crate::Root;
-use crate::theme::{color, pt, r#type, radius};
+use crate::theme::r#type::TextTokens;
+use crate::theme::{color::Palette, pt, radius};
 use crate::ui::editor::Editor;
 use crate::ui::icons;
 use crate::ui::text_field::TextField;
@@ -50,8 +54,14 @@ impl SettingsDrawer {
         self.editor = Some(editor.clone());
         let mut make = |id: &'static str, placeholder: &str, key: &'static str| {
             let field = cx.new(|cx| {
-                let mut f = TextField::new(id, cx);
+                let mut f = TextField::new(id, key == "slug", cx);
                 f.set_placeholder(placeholder);
+                if key == "description" {
+                    f.set_visible_rows(3);
+                }
+                if key == "tags" {
+                    f.show_tag_icon();
+                }
                 f
             });
             let drawer = this.clone();
@@ -68,7 +78,7 @@ impl SettingsDrawer {
         self.slug = Some(make("drawer-slug", "post-url-slug", "slug"));
         self.desc = Some(make(
             "drawer-desc",
-            "Concise summary for search engines…",
+            "Concise summary for search engines and Open Graph cards...",
             "description",
         ));
         self.tags = Some(make(
@@ -142,11 +152,7 @@ impl SettingsDrawer {
             {
                 let rel = editor
                     .clone()
-                    .and_then(|ed| {
-                        ed.update(cx, |ed, cx| {
-                            ed.copy_image_asset(picked, cx)
-                        })
-                    })
+                    .and_then(|ed| ed.update(cx, |ed, cx| ed.copy_image_asset(picked, cx)))
                     .map(|(_, rel)| rel);
                 if let (Some(rel), Some(field)) = (rel, cover_field) {
                     field.update(cx, |f, _| f.set_text(&rel));
@@ -161,24 +167,26 @@ impl SettingsDrawer {
         .detach_and_log_err(cx);
     }
 
-    fn label(text: &str) -> impl IntoElement {
+    fn label(text: &str, colors: Palette) -> Div {
         div()
-            .text_size(px(r#type::LABEL_SM))
-            .text_color(color::on_variant())
+            .label_sm()
+            .text_color(colors.on_variant)
             .child(text.to_string())
     }
 }
 
 impl Render for SettingsDrawer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::for_window(window);
         self.resync(cx);
 
-        let (theme, has_doc, draft, tags, dir_label, fmt_label, extra) =
+        let (theme, live, has_doc, draft, tags, dir_label, fmt_label, extra) =
             match (self.root.clone(), self.editor_clone()) {
                 (Some(root), Some(editor)) => root.read_with(cx, |root, _| {
                     editor.read_with(cx, |ed, _| {
                         (
                             root.theme_name(),
+                            root.server_running(),
                             ed.doc_path().is_some(),
                             ed.fm_draft(),
                             ed.fm_tags(),
@@ -190,6 +198,7 @@ impl Render for SettingsDrawer {
                 }),
                 _ => (
                     String::new(),
+                    false,
                     false,
                     false,
                     Vec::new(),
@@ -206,44 +215,54 @@ impl Render for SettingsDrawer {
             .map(|f| f.read_with(cx, |f, _| f.text().to_string()))
             .unwrap_or_default();
         let mut rows = div().flex().flex_col().gap(px(pt::LG)).child(
-            div().flex().flex_col().gap(px(pt::XS)).child(Self::label("Cover Image")).child(
-                div()
-                    .id("drawer-cover-pick")
-                    .role(Role::Button)
-                    .aria_label("Upload cover image")
-                    .w_full()
-                    .rounded(px(radius::DEFAULT))
-                    .border_1()
-                    .border_color(color::outline())
-                    .border_dashed()
-                    .bg(color::surface())
-                    .px(px(pt::MD))
-                    .py(px(pt::MD))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(pt::XS))
-                    .cursor_pointer()
-                    .on_click(cx.listener(Self::pick_cover))
-                    .child(icons::image(color::on_variant()).w(px(22.)).h(px(22.)))
-                    .child(
-                        div()
-                            .text_size(px(r#type::LABEL_SIZE))
-                            .text_color(color::on_surface())
-                            .child(if cover_text.is_empty() {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(pt::XS))
+                .child(Self::label(
+                    if live {
+                        "Cover Image"
+                    } else {
+                        "Featured Image"
+                    },
+                    colors,
+                ))
+                .child(
+                    div()
+                        .id("drawer-cover-pick")
+                        .role(Role::Button)
+                        .aria_label("Upload cover image")
+                        .w_full()
+                        .rounded(px(radius::DEFAULT))
+                        .border_1()
+                        .border_color(colors.outline)
+                        .border_dashed()
+                        .bg(colors.surface)
+                        .px(px(pt::MD))
+                        .py(px(if live { pt::MD } else { pt::LG }))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(pt::XS))
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(colors.on_variant))
+                        .on_click(cx.listener(Self::pick_cover))
+                        .child(icons::image(colors.on_variant).w(px(24.0)).h(px(24.0)))
+                        .child(div().label_lg().text_color(colors.on_surface).child(
+                            if cover_text.is_empty() {
                                 "Upload cover image".to_string()
                             } else {
                                 cover_text
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(r#type::LABEL_SM))
-                            .text_color(color::on_variant())
-                            .child("16:9 recommended · PNG, JPG, WebP"),
-                    ),
-            ),
+                            },
+                        ))
+                        .child(
+                            div()
+                                .label_sm()
+                                .text_color(colors.on_variant)
+                                .child("16:9 recommended · PNG, JPG, WebP"),
+                        ),
+                ),
         );
 
         // Slug + meta description + tags fields (child entities).
@@ -260,35 +279,45 @@ impl Render for SettingsDrawer {
                 Some(format!("/posts/{slug_hint}/")),
             ),
             ("Meta Description", self.desc.clone(), None),
-            ("Tags & Categories", self.tags.clone(), None),
+            ("Categories & Tags", self.tags.clone(), None),
         ] {
-            let mut col = div()
-                .flex()
-                .flex_col()
-                .gap(px(pt::XS))
-                .child(Self::label(label_text));
+            let description_count = (label_text == "Meta Description").then(|| {
+                field
+                    .as_ref()
+                    .map_or(0, |field| field.read(cx).text().chars().count())
+            });
+            let mut col = div().flex().flex_col().gap(px(pt::XS)).child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(Self::label(label_text, colors))
+                    .children(
+                        description_count
+                            .map(|count| Self::label(&format!("{count} / 160"), colors)),
+                    ),
+            );
             if let Some(f) = field {
                 col = col.child(f);
             }
             if let Some(hint) = extra_row {
-                col = col.child(
-                    div()
-                        .text_size(px(r#type::LABEL_SM))
-                        .text_color(color::on_variant())
-                        .child(hint),
-                );
+                col = col.child(div().label_sm().text_color(colors.on_variant).child(hint));
             }
-            if label_text == "Tags & Categories" && !tags.is_empty() {
-                let mut pills = div().flex().flex_row().flex_wrap().gap(px(pt::XS));
+            if label_text == "Categories & Tags" && !tags.is_empty() {
+                let mut pills = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(pt::XS))
+                    .pt(px(pt::XS));
                 for tag in &tags {
                     pills = pills.child(
                         div()
                             .rounded(px(radius::FULL))
-                            .bg(color::container())
+                            .bg(colors.container)
                             .px(px(pt::SM))
                             .py(px(4.0))
-                            .text_size(px(r#type::LABEL_SM))
-                            .text_color(color::on_surface())
+                            .label_sm()
+                            .text_color(colors.on_surface)
                             .child(tag.clone()),
                     );
                 }
@@ -310,7 +339,7 @@ impl Render for SettingsDrawer {
                 .gap(px(pt::MD))
                 .pt(px(pt::SM))
                 .border_t_1()
-                .border_color(color::outline_variant())
+                .border_color(colors.outline_variant)
                 .child(
                     div()
                         .flex()
@@ -318,14 +347,14 @@ impl Render for SettingsDrawer {
                         .gap(px(pt::XS))
                         .child(
                             div()
-                                .text_size(px(r#type::LABEL_SIZE))
-                                .text_color(color::on_surface())
+                                .label_lg()
+                                .text_color(colors.on_surface)
                                 .child("Draft"),
                         )
                         .child(
                             div()
-                                .text_size(px(r#type::LABEL_SM))
-                                .text_color(color::on_variant())
+                                .label_sm()
+                                .text_color(colors.on_variant)
                                 .child("Exclude from Hugo production build"),
                         ),
                 )
@@ -339,25 +368,21 @@ impl Render for SettingsDrawer {
                         .items_center()
                         .w(px(44.0))
                         .h(px(24.0))
+                        .flex_shrink_0()
                         .rounded(px(radius::FULL))
                         .p(px(2.0))
                         .cursor_pointer()
                         .on_click(cx.listener(Self::toggle_draft));
                     let switch = if draft {
-                        switch.justify_end().bg(color::primary())
+                        switch.justify_end().bg(colors.primary)
                     } else {
-                        switch.justify_start().bg(color::container_high())
+                        switch.justify_start().bg(colors.container_high)
                     };
-                    switch.child(
-                        div()
-                            .size(px(20.0))
-                            .rounded(px(radius::FULL))
-                            .bg(if draft {
-                                color::on_primary()
-                            } else {
-                                color::on_surface()
-                            }),
-                    )
+                    switch.child(div().size(px(20.0)).rounded(px(radius::FULL)).bg(if draft {
+                        colors.on_primary
+                    } else {
+                        colors.on_surface
+                    }))
                 }),
         );
 
@@ -367,7 +392,7 @@ impl Render for SettingsDrawer {
                 .flex()
                 .flex_col()
                 .gap(px(pt::XS))
-                .child(Self::label("More fields (theme)"));
+                .child(Self::label("More fields (theme)", colors));
             for (k, v) in extra {
                 extra_col = extra_col.child(
                     div()
@@ -376,18 +401,8 @@ impl Render for SettingsDrawer {
                         .items_center()
                         .justify_between()
                         .gap(px(pt::MD))
-                        .child(
-                            div()
-                                .text_size(px(r#type::MONO_SIZE))
-                                .text_color(color::on_variant())
-                                .child(k),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(r#type::MONO_SIZE))
-                                .text_color(color::on_surface())
-                                .child(v),
-                        ),
+                        .child(div().mono_sm().text_color(colors.on_variant).child(k))
+                        .child(div().mono_sm().text_color(colors.on_surface).child(v)),
                 );
             }
             rows = rows.child(extra_col);
@@ -396,8 +411,8 @@ impl Render for SettingsDrawer {
         if !has_doc {
             rows = rows.child(
                 div()
-                    .text_size(px(r#type::LABEL_SM))
-                    .text_color(color::on_variant())
+                    .label_sm()
+                    .text_color(colors.on_variant)
                     .child("Open a post to edit its settings."),
             );
         }
@@ -405,10 +420,12 @@ impl Render for SettingsDrawer {
         // Slide-over panel (Stitch: fixed right w-[380px] bg #242424).
         div()
             .w(px(pt::DRAWER_W))
+            .flex_shrink_0()
             .h_full()
-            .bg(color::drawer())
+            .bg(colors.drawer)
             .border_l_1()
-            .border_color(color::outline_variant())
+            .border_color(colors.outline_variant)
+            .when(live, |drawer| drawer.shadow_2xl())
             .flex()
             .flex_col()
             .justify_between()
@@ -422,7 +439,7 @@ impl Render for SettingsDrawer {
                         .px(px(pt::LG))
                         .py(px(pt::MD))
                         .border_b_1()
-                        .border_color(color::outline_variant())
+                        .border_color(colors.outline_variant)
                         .child(
                             div()
                                 .flex()
@@ -431,20 +448,20 @@ impl Render for SettingsDrawer {
                                 .gap(px(pt::SM))
                                 .child(
                                     div()
-                                        .text_size(px(r#type::LABEL_SIZE + 2.0))
-                                        .text_color(color::on_surface())
+                                        .title_md()
+                                        .text_color(colors.on_surface)
                                         .child("Post Settings"),
                                 )
-                                .child(
+                                .children((live && !theme.is_empty()).then(|| {
                                     div()
                                         .rounded(px(radius::FULL))
-                                        .bg(color::primary_container())
+                                        .bg(colors.primary_container)
                                         .px(px(pt::SM))
                                         .py(px(2.0))
-                                        .text_size(px(r#type::LABEL_SM))
-                                        .text_color(color::on_primary_container())
-                                        .child(format!("Detected: {theme}")),
-                                ),
+                                        .label_sm()
+                                        .text_color(colors.on_primary_container)
+                                        .child(format!("Detected: {theme}"))
+                                })),
                         )
                         .child(
                             div()
@@ -456,10 +473,10 @@ impl Render for SettingsDrawer {
                                 .justify_center()
                                 .size(px(32.0))
                                 .rounded(px(radius::FULL))
-                                .text_color(color::on_variant())
                                 .cursor_pointer()
+                                .hover(|style| style.bg(colors.container))
                                 .on_click(cx.listener(Self::close))
-                                .child(icons::x(color::on_variant()).w(px(16.)).h(px(16.))),
+                                .child(icons::x(colors.on_variant).w(px(18.0)).h(px(18.0))),
                         ),
                 ),
             )
@@ -478,21 +495,21 @@ impl Render for SettingsDrawer {
                     .px(px(pt::LG))
                     .py(px(pt::MD))
                     .border_t_1()
-                    .border_color(color::outline_variant())
+                    .border_color(colors.outline_variant)
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(r#type::MONO_SIZE))
-                            .text_color(color::on_variant())
+                            .mono_sm()
+                            .text_color(colors.on_variant)
                             .child(dir_label),
                     )
                     .child(
                         div()
-                            .text_size(px(r#type::LABEL_SM))
-                            .text_color(color::on_variant())
+                            .label_sm()
+                            .text_color(colors.on_variant)
                             .child(fmt_label),
                     ),
             )

@@ -16,7 +16,6 @@ use gpui::{
     App, Bounds, Context, Entity, IntoElement, KeyBinding, QuitMode, Window, WindowBounds,
     WindowOptions, actions, div, prelude::*, px, size,
 };
-use gpui_platform::application;
 
 use hugo::{FileEntry, HugoProject, HugoServer, OpenDoc, detect_project, open_browser, scan_content};
 use ui::{editor::Editor, settings_drawer::SettingsDrawer, sidebar::Sidebar, top_bar::TopBar};
@@ -34,6 +33,7 @@ actions!(
         UndoDoc,
         RedoDoc,
         ToggleSidebar,
+        ToggleMarkdown,
     ]
 );
 
@@ -86,9 +86,18 @@ impl Root {
         }
     }
 
-    /// Wire child → root handles after all entities exist.
-    fn after_build(&mut self, cx: &mut Context<Self>) {
+    /// Wire child → root handles and window lifecycle after all entities exist.
+    fn after_build(&mut self, window: &Window, cx: &mut Context<Self>) {
+        window
+            .observe_window_appearance(|window, _| window.refresh())
+            .detach();
         let this = cx.entity();
+        let close_root = this.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            close_root
+                .update(cx, Root::flush_pending_save)
+                .unwrap_or(true)
+        });
         self.top_bar.update(cx, |c, _| c.set_root(this.clone()));
         self.sidebar.update(cx, |c, _| c.set_root(this.clone()));
         self.editor.update(cx, |c, _| c.set_root(this.clone()));
@@ -289,6 +298,23 @@ impl Root {
         }
     }
 
+    fn flush_pending_save(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.editor.read(cx).is_dirty() {
+            return true;
+        }
+        match self.editor.update(cx, Editor::save_now) {
+            Ok(()) => {
+                self.refresh_files();
+                cx.notify();
+                true
+            }
+            Err(message) => {
+                self.add_notice(message, cx);
+                false
+            }
+        }
+    }
+
     /// Open a file: load front matter + body into the editor.
     pub fn open_file(
         &mut self,
@@ -296,14 +322,11 @@ impl Root {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.flush_pending_save(cx) {
+            return;
+        }
         match OpenDoc::load(&path) {
-            Ok(doc) => {
-                self.selected = Some(path);
-                self.editor.update(cx, |editor, cx| {
-                    editor.open(doc, cx);
-                });
-                cx.notify();
-            }
+            Ok(doc) => self.set_document(doc, cx),
             Err(err) => {
                 self.add_notice(
                     format!("Could not open {}: {err}", path.display()),
@@ -311,6 +334,12 @@ impl Root {
                 );
             }
         }
+    }
+
+    fn set_document(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
+        self.selected = Some(doc.path.clone());
+        self.editor.update(cx, |editor, cx| editor.open(doc, cx));
+        cx.notify();
     }
 
     /// Silent reload when the open file changed on disk and the buffer is
@@ -343,20 +372,25 @@ impl Root {
 
     /// "+ New Post": scaffold `content/posts/untitled.md` from the
     /// archetype template and open it.
-    pub fn new_post(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn new_post(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(site) = self.site.clone() else {
             return;
         };
+        if !self.flush_pending_save(cx) {
+            return;
+        }
         let path = hugo::new_post_path(&site, "untitled");
         let title = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Untitled".to_string());
         let doc = OpenDoc::blank(&path, &site.root, &title);
-        if doc.save().is_ok() {
-            self.refresh_files();
-            self.open_file(path, window, cx);
+        if let Err(err) = doc.save() {
+            self.add_notice(format!("Could not create {}: {err}", path.display()), cx);
+            return;
         }
+        self.refresh_files();
+        self.set_document(doc, cx);
     }
 }
 
@@ -384,25 +418,26 @@ fn watch_loop(dir: &std::path::Path, tx: std::sync::mpsc::Sender<()>) {
 }
 
 impl Render for Root {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = theme::color::Palette::for_window(window);
         div()
             .flex()
-            .flex_col()
             .size_full()
-            .bg(theme::color::surface())
-            .text_color(theme::color::on_surface())
-            .child(self.top_bar.clone())
-            .children(crate::ui::notice::render_notices(self, cx))
+            .bg(colors.surface)
+            .text_color(colors.on_surface)
+            .children(self.sidebar_visible.then(|| self.sidebar.clone()))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .children(self.sidebar_visible.then(|| self.sidebar.clone()))
-                    .child(self.editor.clone())
-                    .children(self.drawer_open.then(|| self.drawer.clone())),
+                    .flex()
+                    .flex_col()
+                    .child(self.top_bar.clone())
+                    .children(crate::ui::notice::render_notices(self, cx, colors))
+                    .child(self.editor.clone()),
             )
+            .children(self.drawer_open.then(|| self.drawer.clone()))
     }
 }
 
@@ -411,6 +446,37 @@ fn site_dir_arg() -> PathBuf {
         .nth(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn bind_shortcuts(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-s", SaveDoc, Some("Editor")),
+        KeyBinding::new("ctrl-s", SaveDoc, Some("Editor")),
+        KeyBinding::new("cmd-b", BoldSel, Some("Editor")),
+        KeyBinding::new("ctrl-b", BoldSel, Some("Editor")),
+        KeyBinding::new("cmd-i", ItalicSel, Some("Editor")),
+        KeyBinding::new("ctrl-i", ItalicSel, Some("Editor")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Editor")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
+        KeyBinding::new("cmd-c", CopySel, Some("Editor")),
+        KeyBinding::new("ctrl-c", CopySel, Some("Editor")),
+        KeyBinding::new("cmd-x", CutSel, Some("Editor")),
+        KeyBinding::new("ctrl-x", CutSel, Some("Editor")),
+        KeyBinding::new("cmd-v", PasteSel, Some("Editor")),
+        KeyBinding::new("ctrl-v", PasteSel, Some("Editor")),
+        KeyBinding::new("cmd-z", UndoDoc, Some("Editor")),
+        KeyBinding::new("ctrl-z", UndoDoc, Some("Editor")),
+        KeyBinding::new("cmd-shift-z", RedoDoc, Some("Editor")),
+        KeyBinding::new("ctrl-shift-z", RedoDoc, Some("Editor")),
+        KeyBinding::new("ctrl-y", RedoDoc, Some("Editor")),
+        KeyBinding::new("ctrl-insert", CopySel, Some("Editor")),
+        KeyBinding::new("shift-insert", PasteSel, Some("Editor")),
+        KeyBinding::new("shift-delete", CutSel, Some("Editor")),
+        KeyBinding::new("cmd-\\", ToggleSidebar, None),
+        KeyBinding::new("ctrl-\\", ToggleSidebar, None),
+        KeyBinding::new("cmd-shift-m", ToggleMarkdown, Some("Editor")),
+        KeyBinding::new("ctrl-shift-m", ToggleMarkdown, Some("Editor")),
+    ]);
 }
 
 fn main() {
@@ -429,36 +495,19 @@ fn main() {
         .unwrap_or_default();
     let first = files.first().map(|f| f.path.clone());
 
-    application()
+    let platform = gpui_platform::current_platform(false);
+    let italic = ui::italic::ItalicGlyphs::new(platform.text_system());
+    gpui::Application::with_platform(platform)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+        cx.set_global(italic);
+        if let Err(err) = theme::register_fonts(cx) {
+            eprintln!("Could not register editor fonts: {err}");
+        }
         let files = files.clone();
         let site = site.clone();
         let first = first.clone();
-        // Phase 6 shortcuts: editor-scoped save/format/clipboard/undo +
-        // global sidebar toggle. Both Cmd (macOS) and Ctrl (Linux/Windows).
-        cx.bind_keys([
-            KeyBinding::new("cmd-s", SaveDoc, Some("Editor")),
-            KeyBinding::new("ctrl-s", SaveDoc, Some("Editor")),
-            KeyBinding::new("cmd-b", BoldSel, Some("Editor")),
-            KeyBinding::new("ctrl-b", BoldSel, Some("Editor")),
-            KeyBinding::new("cmd-i", ItalicSel, Some("Editor")),
-            KeyBinding::new("ctrl-i", ItalicSel, Some("Editor")),
-            KeyBinding::new("cmd-a", SelectAll, Some("Editor")),
-            KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
-            KeyBinding::new("cmd-c", CopySel, Some("Editor")),
-            KeyBinding::new("ctrl-c", CopySel, Some("Editor")),
-            KeyBinding::new("cmd-x", CutSel, Some("Editor")),
-            KeyBinding::new("ctrl-x", CutSel, Some("Editor")),
-            KeyBinding::new("cmd-v", PasteSel, Some("Editor")),
-            KeyBinding::new("ctrl-v", PasteSel, Some("Editor")),
-            KeyBinding::new("cmd-z", UndoDoc, Some("Editor")),
-            KeyBinding::new("ctrl-z", UndoDoc, Some("Editor")),
-            KeyBinding::new("cmd-shift-z", RedoDoc, Some("Editor")),
-            KeyBinding::new("ctrl-shift-z", RedoDoc, Some("Editor")),
-            KeyBinding::new("cmd-\\", ToggleSidebar, None),
-            KeyBinding::new("ctrl-\\", ToggleSidebar, None),
-        ]);
+        bind_shortcuts(cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -483,7 +532,7 @@ fn main() {
                         drawer,
                     )
                 });
-                root.update(cx, |root, cx| root.after_build(cx));
+                root.update(cx, |root, cx| root.after_build(window, cx));
                 if let Some(path) = first {
                     root.update(cx, |root, cx| root.open_file(path, window, cx));
                 }
@@ -497,4 +546,215 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+    use std::{fs, path::Path};
+
+    struct PostFixture {
+        dir: PathBuf,
+        first: PathBuf,
+        second: PathBuf,
+    }
+
+    impl PostFixture {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("santuri-{name}-{}", std::process::id()));
+            let posts = dir.join("content/posts");
+            fs::create_dir_all(&posts).unwrap();
+            let first = posts.join("first.md");
+            let second = posts.join("second.md");
+            fs::write(&first, "First post").unwrap();
+            fs::write(&second, "Second post").unwrap();
+            Self { dir, first, second }
+        }
+
+        fn open(&self, cx: &mut TestAppContext) -> WindowHandle<Root> {
+            let first = self.first.clone();
+            cx.add_window(move |window, cx| {
+                let editor = cx.new(Editor::new);
+                let sidebar = cx.new(|_| Sidebar::new());
+                let top_bar = cx.new(|_| TopBar::new());
+                let drawer = cx.new(|_| SettingsDrawer::new());
+                let mut root = Root::new(None, vec![], top_bar, sidebar, editor, drawer);
+                root.after_build(window, cx);
+                root.open_file(first, window, cx);
+                root
+            })
+        }
+
+        fn site(&self) -> HugoProject {
+            HugoProject {
+                root: self.dir.clone(),
+                theme: "Default".to_string(),
+                content_dir: self.dir.join("content"),
+            }
+        }
+
+        fn block_save(&self) {
+            fs::rename(&self.first, self.first.with_extension("backup")).unwrap();
+            fs::create_dir(&self.first).unwrap();
+        }
+    }
+
+    impl Drop for PostFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn type_pending_edit(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.simulate_input("Pending ");
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert!(root.read(cx).editor.read(cx).is_dirty());
+        });
+    }
+
+    fn assert_pending_post_is_open(cx: &mut VisualTestContext, first: &Path) {
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let root = root.read(cx);
+            let editor = root.editor.read(cx);
+            assert_eq!(root.selected.as_deref(), Some(first));
+            assert!(editor.is_dirty());
+            assert_eq!(editor.doc_signature().unwrap().1, "Pending First post");
+            assert!(
+                root.notices()
+                    .iter()
+                    .any(|notice| notice.text.starts_with("Could not save"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn switching_posts_saves_pending_edits(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("switch-pending-post");
+        let window = fixture.open(cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut cx);
+
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.open_file(fixture.second.clone(), window, cx);
+            });
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&fixture.second));
+        });
+
+        assert_eq!(
+            OpenDoc::load(&fixture.first).unwrap().body,
+            "Pending First post"
+        );
+        assert_eq!(OpenDoc::load(&fixture.second).unwrap().body, "Second post");
+    }
+
+    #[gpui::test]
+    fn opening_a_draft_from_the_writing_header_saves_the_current_post(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("switch-via-draft-menu");
+        let window = fixture.open(cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.files.push(FileEntry {
+                    path: fixture.second.clone(),
+                    rel: "posts/second.md".into(),
+                    title: "Second post".into(),
+                    draft: true,
+                });
+                root.toggle_sidebar(cx);
+            });
+        });
+        type_pending_edit(&mut cx);
+
+        for id in ["drafts-trigger", "draft-0"] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        }
+
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).selected.as_deref(), Some(fixture.second.as_path()));
+        });
+        let saved = fs::read_to_string(&fixture.first).unwrap();
+        assert!(saved.contains("Pending First post"));
+    }
+
+    #[gpui::test]
+    fn switching_posts_keeps_the_current_edit_when_saving_fails(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("switch-unsavable-post");
+        let window = fixture.open(cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut cx);
+        fixture.block_save();
+
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.open_file(fixture.second.clone(), window, cx);
+            });
+        });
+
+        assert_pending_post_is_open(&mut cx, &fixture.first);
+    }
+
+    #[gpui::test]
+    fn new_post_waits_until_the_current_edit_can_be_saved(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("new-after-unsavable-post");
+        let window = fixture.open(cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut cx);
+        fixture.block_save();
+
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.site = Some(fixture.site());
+                root.new_post(window, cx);
+            });
+        });
+
+        let draft_path = fixture.dir.join("content/posts/untitled.md");
+        assert!(!draft_path.exists());
+        assert_pending_post_is_open(&mut cx, &fixture.first);
+
+        fs::remove_dir(&fixture.first).unwrap();
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.new_post(window, cx));
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&draft_path));
+        });
+        assert_eq!(
+            OpenDoc::load(&fixture.first).unwrap().body,
+            "Pending First post"
+        );
+        assert_eq!(
+            OpenDoc::load(&draft_path).unwrap().fm.get_bool("draft"),
+            Some(true)
+        );
+    }
+
+    #[gpui::test]
+    fn closing_window_requires_pending_edits_to_be_saved(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("close-pending-post");
+        let window = fixture.open(cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut cx);
+        fixture.block_save();
+
+        assert!(!cx.simulate_close());
+        assert_pending_post_is_open(&mut cx, &fixture.first);
+
+        fs::remove_dir(&fixture.first).unwrap();
+        assert!(cx.simulate_close());
+        assert_eq!(
+            OpenDoc::load(&fixture.first).unwrap().body,
+            "Pending First post"
+        );
+    }
 }

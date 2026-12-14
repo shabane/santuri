@@ -16,7 +16,7 @@
 - **Why:** GPUI does not have a native embedded WebView out of the box. For MVP, the "Live Preview" (eye icon) button will open/focus the live URL in the system browser (or a lightweight native Markdown preview pane inside GPUI) rather than fighting complex native WebView embedding.
 
 ## ADR-004: Editor Core & UX
-- **Decision:** Single-column centered writing canvas (`max_w(px(720.0))`) with borderless title + body inputs and debounced auto-save (500ms).
+- **Decision:** Single-column centered writing canvas with borderless title and body inputs. Match Stitch's maximum width of 840px in writing mode and 720px with a panel open. Debounce auto-save for 500ms and save pending edits before opening another post, creating a post, or closing the window.
 - **Contextual UI:**
   1. **Floating Selection Toolbar:** Appears above selected text (`#F3F3F3` background, dark icons: Bold, Italic, Link, H1, H2, List, Inline Code, Quote).
   2. **Inline `+` Inserter:** Appears on empty lines; expands horizontally to insert Image, Code Block, or Divider.

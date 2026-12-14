@@ -8,8 +8,8 @@
 //!
 //! Supported inline (MVP): `**bold**` / `__bold__`, `*italic*` / `_italic_`,
 //! `~~strike~~`, `` `code` ``, `[text](url)`, `![alt](src)` (inline shows
-//! alt). Unmatched delimiters render literally. Block level (MVP): a line
-//! whose trimmed content is exactly `![alt](src)` is an image block.
+//! alt). Block formatting covers ATX headings, list markers, quotes,
+//! thematic breaks, fenced code, and standalone images.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,17 @@ pub struct DisplayRun {
     pub style: SpanStyle,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Block {
+    #[default]
+    Text,
+    Heading(u8),
+    Quote,
+    Bullet,
+    Ordered(u32),
+    Rule,
+}
+
 /// View of one source line: display text + style runs + both mappings.
 /// `src_to_disp` has an entry for every source char boundary (markers
 /// collapse to the adjacent display position). `disp_to_src` has an entry
@@ -47,9 +58,12 @@ pub struct DisplayRun {
 /// preserves the surrounding style.
 #[derive(Clone, Debug, Default)]
 pub struct LineView {
-    /// Rendered text (markers stripped).
+    /// Rendered text, with markers visible or hidden according to the view.
     pub display: String,
     pub runs: Vec<DisplayRun>,
+    pub block: Block,
+    /// Bytes of Markdown hard-break syntax at the end of this line.
+    pub hard_break: usize,
     pub src_to_disp: Vec<(usize, usize)>,
     pub disp_to_src: Vec<(usize, usize)>,
 }
@@ -67,6 +81,8 @@ impl LineView {
         Self {
             display: source.to_string(),
             runs: Vec::new(),
+            block: Block::Text,
+            hard_break: 0,
             src_to_disp,
             disp_to_src,
         }
@@ -111,10 +127,149 @@ impl LineView {
     fn src_len(&self) -> usize {
         self.src_to_disp.last().map(|(s, _)| *s).unwrap_or(0)
     }
+
+    /// Map visible content back to source, leaving surrounding delimiters out.
+    pub fn source_range(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.src_to_disp.partition_point(|&(_, d)| d <= range.start) - 1;
+        let end = self.src_to_disp.partition_point(|&(_, d)| d < range.end);
+        self.src_to_disp[start].0..self.src_to_disp[end].0
+    }
+}
+
+/// Keep the source text visible while styling the same content as the hidden view.
+pub fn line_view_with_markers(source: &str) -> LineView {
+    let hidden = line_view(source);
+    let mut visible = LineView::plain(source);
+    visible.block = hidden.block;
+    visible.runs = hidden
+        .runs
+        .iter()
+        .filter(|run| !run.range.is_empty())
+        .map(|run| DisplayRun {
+            range: hidden.source_range(run.range.clone()),
+            style: run.style,
+        })
+        .collect();
+    visible
+}
+
+pub fn hard_break_suffix(source: &str) -> usize {
+    let spaces = source.bytes().rev().take_while(|&b| b == b' ').count();
+    if spaces >= 2 {
+        spaces
+    } else if source.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Render a text line and retain the source offsets for a hidden hard break.
+pub fn document_line_view(source: &str, show_markers: bool, has_next: bool) -> LineView {
+    let hard_break = if has_next && block_content(source).0 == Block::Text {
+        hard_break_suffix(source)
+    } else {
+        0
+    };
+    let end = source.len() - hard_break;
+    let mut view = if show_markers {
+        line_view_with_markers(source)
+    } else {
+        let mut view = line_view(&source[..end]);
+        view.src_to_disp
+            .extend((end + 1..=source.len()).map(|i| (i, view.display.len())));
+        view
+    };
+    view.hard_break = hard_break;
+    view
 }
 
 /// Parse one source line into its display view.
 pub fn line_view(source: &str) -> LineView {
+    let (block, content) = block_content(source);
+    let mut view = inline_view(&source[content.clone()]);
+    view.block = block;
+    if block == Block::Text {
+        return view;
+    }
+
+    // Keep source edit positions for the stripped prefix and suffix.
+    for (s, _) in &mut view.src_to_disp {
+        *s += content.start;
+    }
+    for (_, s) in &mut view.disp_to_src {
+        *s += content.start;
+    }
+    view.src_to_disp.splice(
+        ..0,
+        source[..content.start].char_indices().map(|(i, _)| (i, 0)),
+    );
+    view.src_to_disp.extend(
+        source[content.end..]
+            .char_indices()
+            .skip(1)
+            .map(|(i, _)| (content.end + i, view.display.len())),
+    );
+    if content.end < source.len() {
+        view.src_to_disp.push((source.len(), view.display.len()));
+    }
+    view
+}
+
+/// Identify a block and the byte range of its Markdown content.
+pub fn block_content(source: &str) -> (Block, Range<usize>) {
+    let line = source.trim_start_matches(' ');
+    let indent = source.len() - line.len();
+    let end = source.len();
+    if indent > 3 || line.is_empty() {
+        return (Block::Text, 0..end);
+    }
+    let first = line.as_bytes()[0];
+    if matches!(first, b'-' | b'*' | b'_') {
+        let marks = line.bytes().filter(|b| !matches!(b, b' ' | b'\t'));
+        if marks.clone().count() >= 3 && marks.into_iter().all(|b| b == first) {
+            return (Block::Rule, end..end);
+        }
+    }
+
+    let has_gap = |offset| matches!(line.as_bytes().get(offset), None | Some(b' ' | b'\t'));
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let (block, marker_len) = if (1..=6).contains(&hashes) && has_gap(hashes) {
+        (Block::Heading(hashes as u8), hashes)
+    } else if first == b'>' {
+        (Block::Quote, 1)
+    } else if matches!(first, b'-' | b'+' | b'*') && has_gap(1) {
+        (Block::Bullet, 1)
+    } else if (1..=9).contains(&digits)
+        && matches!(line.as_bytes().get(digits), Some(b'.' | b')'))
+        && has_gap(digits + 1)
+    {
+        (Block::Ordered(line[..digits].parse().unwrap()), digits + 1)
+    } else {
+        return (Block::Text, 0..end);
+    };
+
+    let after_marker = &line[marker_len..];
+    let content = after_marker.trim_start_matches([' ', '\t']);
+    let start = end - content.len();
+    if matches!(block, Block::Heading(_)) {
+        let trimmed = content.trim_end_matches([' ', '\t']);
+        let before_hashes = trimmed.trim_end_matches('#');
+        if before_hashes.len() < trimmed.len()
+            && (before_hashes.is_empty() || before_hashes.ends_with([' ', '\t']))
+        {
+            return (
+                block,
+                start..start + before_hashes.trim_end_matches([' ', '\t']).len(),
+            );
+        }
+        return (block, start..start + trimmed.len());
+    }
+    (block, start..end)
+}
+
+fn inline_view(source: &str) -> LineView {
     if !source
         .bytes()
         .any(|b| matches!(b, b'*' | b'_' | b'~' | b'`' | b'[' | b'!' | b'\\'))
@@ -355,6 +510,8 @@ pub fn line_view(source: &str) -> LineView {
     LineView {
         display,
         runs,
+        block: Block::Text,
+        hard_break: 0,
         src_to_disp,
         disp_to_src,
     }
@@ -577,6 +734,76 @@ pub fn parse_image_block(line: &str) -> Option<(String, String)> {
     Some((alt, src))
 }
 
+/// Fenced-code-block role of one source line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// Everything outside fenced code (normal Markdown text).
+    Text,
+    /// Opening fence line, e.g. ```` ```bash ````.
+    FenceOpen,
+    /// A line inside a fenced code block.
+    Code,
+    /// Closing fence line, e.g. ```` ``` ````.
+    FenceClose,
+}
+
+/// Fence marker details: the marker char, its run length and the info
+/// string (language), which is empty on closing fences.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fence {
+    pub marker: char,
+    pub len: usize,
+    pub lang: String,
+}
+
+/// Parse a fence line (trimmed): 3+ backticks or tildes, optional info.
+pub fn parse_fence(line: &str) -> Option<Fence> {
+    let t = line.trim();
+    let marker = t.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = t.chars().take_while(|c| *c == marker).count();
+    if len < 3 {
+        return None;
+    }
+    let lang = t[len..].trim().to_string();
+    Some(Fence { marker, len, lang })
+}
+
+/// Classify every line as fence / code / text. Unclosed fences run to EOF
+/// (CommonMark behaviour), so a half-typed block never flips back to text.
+pub fn line_kinds(lines: &[String]) -> Vec<LineKind> {
+    let mut out = vec![LineKind::Text; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(open) = parse_fence(&lines[i]) else {
+            i += 1;
+            continue;
+        };
+        out[i] = LineKind::FenceOpen;
+        let mut j = i + 1;
+        while j < lines.len() {
+            if let Some(close) = parse_fence(&lines[j])
+                && close.marker == open.marker
+                && close.len >= open.len
+                && close.lang.is_empty()
+            {
+                break;
+            }
+            out[j] = LineKind::Code;
+            j += 1;
+        }
+        if j < lines.len() {
+            out[j] = LineKind::FenceClose;
+            i = j + 1;
+        } else {
+            i = j;
+        }
+    }
+    out
+}
+
 fn split_src_title(src: &str) -> String {
     for (i, c) in src.char_indices() {
         if c == '"' || c == '\'' {
@@ -662,6 +889,49 @@ mod tests {
     }
 
     #[test]
+    fn fences_classify_code_inside_only() {
+        let lines: Vec<String> = ["intro", "```bash", "unzip <file>", "```", "outro"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            line_kinds(&lines),
+            vec![
+                LineKind::Text,
+                LineKind::FenceOpen,
+                LineKind::Code,
+                LineKind::FenceClose,
+                LineKind::Text,
+            ]
+        );
+    }
+
+    #[test]
+    fn unclosed_fence_runs_to_eof() {
+        let lines: Vec<String> = ["```", "still code", "  ```not a close"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            line_kinds(&lines),
+            vec![
+                LineKind::FenceOpen,
+                LineKind::Code,
+                LineKind::Code,
+            ]
+        );
+    }
+
+    #[test]
+    fn fence_needs_three_markers() {
+        assert!(parse_fence("``code``").is_none());
+        assert!(parse_fence("text ```").is_none());
+        let f = parse_fence("```bash").unwrap();
+        assert_eq!((f.marker, f.len, f.lang.as_str()), ('`', 3, "bash"));
+        assert_eq!(parse_fence("~~~~").unwrap().lang, "");
+    }
+
+    #[test]
     fn image_path_resolves() {
         let post = Path::new("/site/content/posts/a.md");
         let site = Path::new("/site");
@@ -696,5 +966,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn visible_markers_preserve_inline_styles_and_source_offsets() {
+        let source = r"**پررنگ**_کج_ ~~خط~~ `*literal*` [link](https://example.com) \*plain\*";
+        let view = line_view_with_markers(source);
+        assert_eq!(view.display, source);
+        let styled: Vec<_> = view
+            .runs
+            .iter()
+            .map(|run| (&view.display[run.range.clone()], run.style))
+            .collect();
+        assert_eq!(
+            styled.iter().map(|(text, _)| *text).collect::<Vec<_>>(),
+            ["پررنگ", "کج", "خط", "*literal*", "link"],
+        );
+        assert!(styled[0].1.bold);
+        assert!(styled[1].1.italic);
+        assert!(styled[2].1.strikethrough);
+        assert!(styled[3].1.code);
+        assert!(styled[4].1.link);
+        for (byte, _) in source.char_indices() {
+            assert_eq!(view.display_to_source(byte), byte);
+            assert_eq!(view.source_to_display(byte), byte);
+        }
+    }
+    #[test]
+    fn block_views_hide_markers_without_moving_source_offsets() {
+        for (source, content, block) in [
+            ("## **تیتر** ##", "تیتر", Block::Heading(2)),
+            ("# Heading", "Heading", Block::Heading(1)),
+            ("-  Item", "Item", Block::Bullet),
+            ("> نقل‌قول", "نقل‌قول", Block::Quote),
+            ("1. First", "First", Block::Ordered(1)),
+            ("---", "", Block::Rule),
+        ] {
+            let hidden = line_view(source);
+            assert_eq!(hidden.display, content, "{source}");
+            assert_eq!(hidden.block, block);
+            let visible = line_view_with_markers(source);
+            assert_eq!(visible.display, source);
+            assert_eq!(visible.block, block);
+            let start = source.find(content).unwrap();
+            assert_eq!(hidden.source_to_display(start), 0);
+            if !content.is_empty() {
+                assert_eq!(
+                    hidden.source_range(0..content.len()),
+                    start..start + content.len()
+                );
+            }
+        }
+        assert_eq!(line_view("#tag").display, "#tag");
+        assert_eq!(line_view(r"\> literal").display, "> literal");
     }
 }

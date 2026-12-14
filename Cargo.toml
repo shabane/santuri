@@ -11,6 +11,7 @@ rust-version = "1.89"
 
 [dependencies]
 gpui = "0.3.0"
+image = { version = "0.25", default-features = false }
 # Backend features are REQUIRED on Linux: gpui_platform connects GPUI to
 # the OS. Without wayland/x11 the app silently starts headless (no window).
 # See https://gpui.rs/docs/ ("Add GPUI from crates.io").
@@ -22,6 +23,7 @@ walkdir = "2"
 notify = "8"
 # UAX#9 visual ordering for RTL text (same versions gpui itself uses).
 unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
 unicode-segmentation = "1.14"
 
 [dev-dependencies]

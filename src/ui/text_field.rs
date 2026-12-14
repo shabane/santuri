@@ -8,45 +8,60 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, Div, Element, ElementId, Entity, EntityInputHandler,
-    ElementInputHandler, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyDownEvent,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ShapedLine, Stateful, Style, TextRun, UTF16Selection, Window, div, fill, point,
-    prelude::*, px, relative, size,
+    App, Bounds, Context, CursorStyle, Div, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyDownEvent,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ShapedLine,
+    Stateful, Style, TextRun, UTF16Selection, Window, div, fill, point, prelude::*, px, relative,
+    size,
 };
 
 use super::bidi;
-use super::editor::{byte_to_utf16, split_at, utf16_len, utf16_to_byte};
-use crate::theme::{color, pt, r#type, radius};
+use super::editor::{Editor, byte_to_utf16, is_rtl_line, split_at, utf16_len, utf16_to_byte};
+use crate::theme::r#type::{BODY_MD_LINE, TextTokens};
+use crate::theme::{color::Palette, pt, radius};
 
 /// `Fn(&str, &mut Window, &mut App)` — owner sync, e.g. into front matter.
 pub type EditCallback = Box<dyn Fn(&str, &mut Window, &mut App)>;
 
 pub struct TextField {
     id: &'static str,
+    monospace: bool,
+    visible_rows: usize,
+    tag_icon: bool,
     focus: FocusHandle,
     text: String,
     cursor: usize,
     placeholder: String,
     on_edit: Option<EditCallback>,
     marked: Option<Range<usize>>,
-    geom: Option<(Bounds<Pixels>, bidi::VisualRow)>,
+    geometry: Vec<FieldGeometry>,
     dragging: bool,
 }
 
 impl TextField {
-    pub fn new(id: &'static str, cx: &mut Context<Self>) -> Self {
+    pub fn new(id: &'static str, monospace: bool, cx: &mut Context<Self>) -> Self {
         Self {
             id,
+            monospace,
+            visible_rows: 1,
+            tag_icon: false,
             focus: cx.focus_handle(),
             text: String::new(),
             cursor: 0,
             placeholder: String::new(),
             on_edit: None,
             marked: None,
-            geom: None,
+            geometry: Vec::new(),
             dragging: false,
         }
+    }
+
+    pub fn set_visible_rows(&mut self, rows: usize) {
+        self.visible_rows = rows;
+    }
+
+    pub fn show_tag_icon(&mut self) {
+        self.tag_icon = true;
     }
 
     pub fn set_placeholder(&mut self, placeholder: &str) {
@@ -169,12 +184,12 @@ impl TextField {
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.dragging = true;
-        self.move_to(ev.position.x, cx);
+        self.move_to(ev.position, cx);
     }
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.dragging {
-            self.move_to(ev.position.x, cx);
+            self.move_to(ev.position, cx);
         }
     }
 
@@ -185,18 +200,16 @@ impl TextField {
         }
     }
 
-    fn move_to(&mut self, x_win: Pixels, cx: &mut Context<Self>) {
-        if let Some((bounds, vrow)) = &self.geom {
-            let over = bounds.size.width - vrow.width;
-            let rtl = super::editor::is_rtl_line(&self.text);
-            let dx = if rtl && over > px(0.0) {
-                over
-            } else {
-                px(0.0)
-            };
-            let local = (x_win - bounds.left() - dx).max(px(0.0));
-            let byte = bidi::byte_for_x(vrow, local, false).min(self.text.len());
-            self.cursor = self.text[..byte].chars().count();
+    fn move_to(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let row = self
+            .geometry
+            .iter()
+            .find(|row| row.bounds.bottom() > position.y)
+            .or_else(|| self.geometry.last());
+        if let Some(row) = row {
+            let local = position.x - row.origin_x();
+            let byte = row.start + bidi::byte_for_x(&row.visual, local, false);
+            self.cursor = self.text[..byte.min(self.text.len())].chars().count();
             self.marked = None;
             cx.notify();
         }
@@ -205,19 +218,30 @@ impl TextField {
     /// Rendered by the owner as a child entity (has its own focus + keys).
     fn render_inner(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let focused = self.focus.is_focused(window);
-        div()
+        let colors = Palette::for_window(window);
+        let frame = div()
             .id(self.id)
             .w_full()
             .rounded(px(radius::DEFAULT))
-            .bg(color::surface())
+            .bg(colors.surface)
             .border_1()
             .border_color(if focused {
-                color::primary()
+                colors.primary
             } else {
-                color::outline_variant()
+                colors.outline_variant
             })
             .px(px(pt::MD))
             .py(px(pt::SM))
+            .when(self.tag_icon, |frame| {
+                frame.relative().pl(px(40.0)).child(
+                    div()
+                        .absolute()
+                        .left(px(12.0))
+                        .top(px(10.0))
+                        .child(super::icons::tag(colors.on_variant).size(px(18.0))),
+                )
+            })
+            .overflow_hidden()
             .cursor(CursorStyle::IBeam)
             .key_context("DrawerField")
             .track_focus(&self.focus)
@@ -225,10 +249,26 @@ impl TextField {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
-            .child(FieldRow {
-                field: cx.entity(),
-            })
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up));
+        let frame = if self.monospace {
+            frame.mono_sm()
+        } else {
+            frame.body_md()
+        };
+        if self.text.is_empty() && !focused {
+            frame.text_color(colors.placeholder).child(
+                div()
+                    .when(self.visible_rows == 1, |placeholder| placeholder.truncate())
+                    .when(self.visible_rows > 1, |placeholder| {
+                        placeholder.min_h(px(BODY_MD_LINE) * self.visible_rows as f32)
+                    })
+                    .child(self.placeholder.clone()),
+            )
+        } else {
+            frame
+                .text_color(colors.on_surface)
+                .child(FieldRow { field: cx.entity() })
+        }
     }
 }
 
@@ -240,25 +280,6 @@ impl Focusable for TextField {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.text.is_empty() && !self.focus.is_focused(window) {
-            // Placeholder without a custom element (no interaction needed).
-            return div()
-                .id(self.id)
-                .w_full()
-                .rounded(px(radius::DEFAULT))
-                .bg(color::surface())
-                .border_1()
-                .border_color(color::outline_variant())
-                .px(px(pt::MD))
-                .py(px(pt::SM))
-                .key_context("DrawerField")
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(Self::handle_key))
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-                .text_size(px(r#type::MONO_SIZE))
-                .text_color(color::placeholder())
-                .child(self.placeholder.clone());
-        }
         self.render_inner(window, cx)
     }
 }
@@ -274,10 +295,7 @@ impl EntityInputHandler for TextField {
         _cx: &mut Context<Self>,
     ) -> Option<String> {
         let len = utf16_len(&self.text);
-        let (s, e) = (
-            range_utf16.start.min(len),
-            range_utf16.end.min(len),
-        );
+        let (s, e) = (range_utf16.start.min(len), range_utf16.end.min(len));
         actual_range.replace(s..e);
         let (bs, be) = (utf16_to_byte(&self.text, s), utf16_to_byte(&self.text, e));
         Some(self.text[bs..be].to_string())
@@ -326,8 +344,7 @@ impl EntityInputHandler for TextField {
     ) -> Option<Range<usize>> {
         self.marked.clone().map(|r| {
             let len = self.text.len();
-            byte_to_utf16(&self.text, r.start.min(len))
-                ..byte_to_utf16(&self.text, r.end.min(len))
+            byte_to_utf16(&self.text, r.start.min(len))..byte_to_utf16(&self.text, r.end.min(len))
         })
     }
 
@@ -436,19 +453,35 @@ struct FieldRow {
     field: Entity<TextField>,
 }
 
+#[derive(Clone)]
+struct FieldGeometry {
+    bounds: Bounds<Pixels>,
+    visual: bidi::VisualRow,
+    start: usize,
+    rtl: bool,
+}
+
+impl FieldGeometry {
+    fn origin_x(&self) -> Pixels {
+        self.bounds.left()
+            + if self.rtl {
+                (self.bounds.size.width - self.visual.width).max(px(0.0))
+            } else {
+                px(0.0)
+            }
+    }
+}
+
 struct FieldPaint {
-    vrow: bidi::VisualRow,
+    geometry: FieldGeometry,
     pieces: Vec<ShapedLine>,
-    /// Whole line to paint unmodified when the engine already produced
-    /// visual (RTL) positions.
     raw: Option<ShapedLine>,
     cursor_x: Option<Pixels>,
-    rtl: bool,
 }
 
 impl Element for FieldRow {
     type RequestLayoutState = ();
-    type PrepaintState = Option<FieldPaint>;
+    type PrepaintState = Vec<FieldPaint>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -467,7 +500,7 @@ impl Element for FieldRow {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
+        style.size.height = (window.line_height() * self.field.read(cx).visible_rows as f32).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -475,142 +508,154 @@ impl Element for FieldRow {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
         let field = self.field.read(cx);
         let style = window.text_style();
-        // Field text and placeholder both render at MONO_SIZE (13px):
-        // keep the shaped size identical so the caret never drifts.
-        let font_size = px(r#type::MONO_SIZE);
+        let line_height = window.line_height();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let text = field.text.replace(['\r', '\n'], " ");
+        let rtl = is_rtl_line(&text);
+        let system = window.text_system();
         let base_run = TextRun {
-            len: field.text.len(),
+            len: text.len(),
             font: style.font(),
             color: style.color,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        // Underline the marked (composing) range, like the input example.
-        // Three runs so the tail after the mark still renders.
-        let marked = field.marked.clone().filter(|r| r.start < field.text.len());
-        let runs = match marked {
-            Some(m) => {
-                let m_end = m.end.min(field.text.len());
-                [
-                    TextRun {
-                        len: m.start,
-                        ..base_run.clone()
-                    },
-                    TextRun {
-                        len: m_end.saturating_sub(m.start),
-                        underline: Some(gpui::UnderlineStyle {
-                            color: Some(style.color),
-                            thickness: px(1.0),
-                            wavy: false,
-                        }),
-                        ..base_run.clone()
-                    },
-                    TextRun {
-                        len: field.text.len().saturating_sub(m_end),
-                        ..base_run.clone()
-                    },
-                ]
-                .into_iter()
-                .filter(|r| r.len > 0)
-                .collect::<Vec<_>>()
-            }
-            None => vec![base_run],
+        let shape = |start: usize, end: usize| {
+            let run = |len| TextRun {
+                len,
+                ..base_run.clone()
+            };
+            let runs = match field.marked.as_ref() {
+                Some(mark) if mark.end > start && mark.start < end => {
+                    let head = mark.start.saturating_sub(start);
+                    let marked = mark.end.min(end) - start - head;
+                    vec![
+                        run(head),
+                        TextRun {
+                            underline: Some(gpui::UnderlineStyle {
+                                color: Some(style.color),
+                                thickness: px(1.0),
+                                wavy: false,
+                            }),
+                            ..run(marked)
+                        },
+                        run(end - start - head - marked),
+                    ]
+                }
+                _ => vec![run(end - start)],
+            };
+            bidi::shape_in_paragraph(
+                system,
+                text[start..end].to_owned().into(),
+                font_size,
+                &runs,
+                rtl,
+            )
         };
-        let shaped = window.text_system().shape_line(
-            field.text.clone().into(),
-            font_size,
-            &runs,
-            None,
-        );
-        let vp = bidi::shaped_visual_pieces(&shaped);
-        let cursor_x = Some(bidi::caret_x(
-            &vp.vrow,
-            super::editor::split_at(&field.text, field.cursor).0.len(),
-        ));
-        let rtl = super::editor::is_rtl_line(&field.text);
-        Some(FieldPaint {
-            vrow: vp.vrow,
-            pieces: vp.pieces,
-            raw: vp.raw,
-            cursor_x,
-            rtl,
-        })
+        let whole = shape(0, text.len());
+        let rows = if field.visible_rows > 1 {
+            Editor::split_rows(&whole, bounds.size.width, |start, end| {
+                shape(start, end).width()
+            })
+        } else {
+            vec![(0, text.len())]
+        };
+        let byte = split_at(&text, field.cursor).0.len();
+        let active = rows
+            .partition_point(|(start, _)| *start <= byte)
+            .saturating_sub(1);
+        let first = active.saturating_sub(field.visible_rows - 1);
+        rows.into_iter()
+            .enumerate()
+            .skip(first)
+            .take(field.visible_rows)
+            .map(|(index, (start, end))| {
+                let shaped = if start == 0 && end == text.len() {
+                    whole.clone()
+                } else {
+                    shape(start, end)
+                };
+                let paint = bidi::shaped_visual_pieces_in_paragraph(&shaped, Some(rtl));
+                FieldPaint {
+                    cursor_x: (index == active).then(|| bidi::caret_x(&paint.vrow, byte - start)),
+                    geometry: FieldGeometry {
+                        bounds: Bounds::new(
+                            point(
+                                bounds.left(),
+                                bounds.top() + line_height * (index - first) as f32,
+                            ),
+                            size(bounds.size.width, line_height),
+                        ),
+                        visual: paint.vrow,
+                        start,
+                        rtl,
+                    },
+                    pieces: paint.pieces,
+                    raw: paint.raw,
+                }
+            })
+            .collect()
     }
 
     fn paint(
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(mut paint) = prepaint.take() else {
-            return;
-        };
-        let field = self.field.read(cx);
-        let focused = field.focus.is_focused(window);
-        let show_cursor = paint.cursor_x.is_some() && focused;
-        self.field.update(cx, |f, _| {
-            f.geom = Some((bounds, paint.vrow.clone()));
+        let focus = self.field.read(cx).focus.clone();
+        let focused = focus.is_focused(window);
+        let line_height = window.line_height();
+        self.field.update(cx, |field, _| {
+            field.geometry = prepaint.iter().map(|row| row.geometry.clone()).collect();
         });
-        // RTL fields hug the right edge, mirroring the editor rows.
-        let over = bounds.size.width - paint.vrow.width;
-        let dx = if paint.rtl && over > px(0.0) {
-            over
-        } else {
-            px(0.0)
-        };
-        if let Some(raw) = paint.raw.take() {
-            raw.paint(
-                point(bounds.left() + dx, bounds.top()),
-                window.line_height(),
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            )
-            .unwrap_or(());
-        } else {
-            for (vp, sp) in paint.vrow.pieces.iter().zip(paint.pieces.iter()) {
-                sp.paint(
-                    point(bounds.left() + dx + vp.x, bounds.top()),
-                    window.line_height(),
+        for paint in prepaint.drain(..) {
+            let geometry = &paint.geometry;
+            let x = geometry.origin_x();
+            let y = geometry.bounds.top();
+            let pieces = geometry
+                .visual
+                .pieces
+                .iter()
+                .zip(paint.pieces.iter())
+                .map(|(piece, shaped)| (piece.x, shaped));
+            let whole = paint.raw.iter().map(|line| (px(0.0), line));
+            for (offset, shaped) in whole.chain(pieces) {
+                let _ = shaped.paint(
+                    point(x + offset, y),
+                    line_height,
                     gpui::TextAlign::Left,
                     None,
                     window,
                     cx,
-                )
-                .unwrap_or(());
+                );
             }
-        }
-        if let (Some(x), true) = (paint.cursor_x, show_cursor) {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(bounds.left() + dx + x, bounds.top() + px(2.0)),
-                    size(px(2.0), bounds.bottom() - bounds.top() - px(4.0)),
-                ),
-                color::on_surface(),
-            ));
-        }
-        // Single row: always the IME target while focused.
-        if focused {
-            let focus = self.field.read(cx).focus.clone();
-            window.handle_input(
-                &focus,
-                ElementInputHandler::new(bounds, self.field.clone()),
-                cx,
-            );
+            if focused && let Some(cursor_x) = paint.cursor_x {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x + cursor_x, y + px(2.0)),
+                        size(px(2.0), line_height - px(4.0)),
+                    ),
+                    Palette::for_window(window).on_surface,
+                ));
+                window.handle_input(
+                    &focus,
+                    ElementInputHandler::new(geometry.bounds, self.field.clone()),
+                    cx,
+                );
+            }
         }
     }
 }

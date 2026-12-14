@@ -1,35 +1,35 @@
 //! Bidirectional text layout for the editor.
 //!
-//! GPUI 0.3's `shape_line` lays glyphs out in logical order (verified by test:
-//! `x_for_index` grows monotonically with the byte index even for RTL text),
-//! so Persian/Arabic/Hebrew paragraphs would read backwards. This module
-//! restores visual order on top of GPUI shaping:
-//!
-//! 1. `unicode-bidi` splits a line into visual runs (already in paint order)
-//!    and reports each run's direction.
-//! 2. Every run is split into grapheme clusters; RTL runs are laid out in
-//!    reverse so shaped glyph forms are preserved — splitting never
-//!    re-shapes, it only redistributes already-shaped glyphs.
-//! 3. Caret, selection and hit-testing all go through the same piece map,
-//!    so they stay consistent with what is painted.
+//! Native shapers position RTL glyphs visually. Use their glyph positions
+//! for hit testing and paint the shaped line intact. For the test shaper,
+//! which lays glyphs out in logical order, reorder the shaped graphemes.
+//! Caret, selection, and hit testing share the resulting visual geometry.
 //!
 //! Base direction (for alignment) still comes from `is_rtl_line`
 //! (first-strong-character rule); this module handles order *within* lines.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use gpui::{Pixels, ShapedLine, px};
+use gpui::{LineLayout, Pixels, ShapedLine, SharedString, TextRun, WindowTextSystem, px};
+use std::sync::Arc;
+use unicode_bidi::{BidiClass, Level, bidi_class};
 
 /// True for characters in RTL script blocks (Hebrew, Arabic and friends).
 /// Single source of truth shared with the base-direction heuristic in
 /// `editor::is_rtl_line` (which applies the first-strong-character rule).
 pub(crate) fn is_rtl_char(ch: char) -> bool {
-    let b = ch as u32;
-    (0x0590..=0x08FF).contains(&b)
-        || (0xFB1D..=0xFDFD).contains(&b)
-        || (0xFE70..=0xFEFF).contains(&b)
-        || (0x10800..=0x10FFF).contains(&b)
+    matches!(bidi_class(ch), BidiClass::R | BidiClass::AL)
+}
+
+pub(crate) fn is_rtl_paragraph(text: &str) -> bool {
+    text.chars()
+        .find_map(|ch| match bidi_class(ch) {
+            BidiClass::R | BidiClass::AL => Some(true),
+            BidiClass::L => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// One paintable piece of a visual row, in visual (left→right) order.
@@ -68,7 +68,7 @@ pub fn layout_visual_row<F>(row_text: &str, x_for_index: &F) -> VisualRow
 where
     F: Fn(usize) -> Pixels,
 {
-    let order = visual_order(row_text);
+    let order = visual_order(row_text, None);
     if order.is_empty() {
         return VisualRow {
             pieces: Vec::new(),
@@ -81,19 +81,20 @@ where
 /// Visual slots of `row_text` in paint (left→right) order: grapheme
 /// clusters of each UAX#9 visual run, reversed inside RTL runs.
 /// Pure-LTR text (or bidi with no usable runs) yields logical order.
-fn visual_order(row_text: &str) -> Vec<(Range<usize>, bool)> {
+fn visual_order(row_text: &str, paragraph_rtl: Option<bool>) -> Vec<(Range<usize>, bool)> {
     if row_text.is_empty() {
         return Vec::new();
     }
     // Fast path: no RTL characters — graphemes in logical order.
-    if !row_text.chars().any(is_rtl_char) {
+    if paragraph_rtl != Some(true) && !row_text.chars().any(is_rtl_char) {
         return grapheme_ranges(row_text, 0)
             .into_iter()
             .map(|(s, e)| (s..e, false))
             .collect();
     }
 
-    let bidi = unicode_bidi::BidiInfo::new(row_text, None);
+    let level = paragraph_rtl.map(|rtl| if rtl { Level::rtl() } else { Level::ltr() });
+    let bidi = unicode_bidi::BidiInfo::new(row_text, level);
     if bidi.paragraphs.is_empty() {
         return grapheme_ranges(row_text, 0)
             .into_iter()
@@ -101,27 +102,20 @@ fn visual_order(row_text: &str) -> Vec<(Range<usize>, bool)> {
             .collect();
     }
     let para = &bidi.paragraphs[0];
-    let (_levels, runs) = bidi.visual_runs(para, 0..row_text.len());
+    let (levels, runs) = bidi.visual_runs(para, 0..row_text.len());
 
-    let mut order = Vec::new();
+    let graphemes = grapheme_ranges(row_text, 0);
+    let mut order = Vec::with_capacity(graphemes.len());
     for run in runs {
-        let (mut s, mut e) = (run.start, run.end);
-        s = s.min(row_text.len());
-        e = e.min(row_text.len());
-        if s >= e {
-            continue;
-        }
-        // Guard against non-char-boundary run edges from bidi: snap to text.
-        if !row_text.is_char_boundary(s) || !row_text.is_char_boundary(e) {
-            continue;
-        }
-        let rtl = bidi.levels.get(s).map(|l| l.is_rtl()).unwrap_or(false);
-        let mut clusters = grapheme_ranges(&row_text[s..e], s);
+        let start = graphemes.partition_point(|(start, _)| *start < run.start);
+        let end = graphemes.partition_point(|(start, _)| *start < run.end);
+        let clusters = &graphemes[start..end];
+        let rtl = levels.get(run.start).is_some_and(|level| level.is_rtl());
+        let piece = |&(start, end)| (start..end, rtl);
         if rtl {
-            clusters.reverse();
-        }
-        for (cs, ce) in clusters {
-            order.push((cs..ce, rtl));
+            order.extend(clusters.iter().rev().map(piece));
+        } else {
+            order.extend(clusters.iter().map(piece));
         }
     }
     // If bidi produced nothing usable (e.g. all-neutrals edge case),
@@ -176,34 +170,63 @@ fn grapheme_ranges(s: &str, base: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Map a logical byte offset to its visual x within a laid-out row.
-/// Pieces tile the byte range, so the first containing piece wins
-/// (shared edges map to the same visual point from either side).
-/// Inside a piece the offset interpolates proportionally — mirrored for
-/// RTL pieces, so logical byte order always maps onto visual order.
 pub fn caret_x(row: &VisualRow, byte: usize) -> Pixels {
-    for p in &row.pieces {
-        let (s, e) = (p.byte_range.start, p.byte_range.end);
-        if s <= byte && byte <= e {
-            if e == s {
-                return p.x;
-            }
-            let f = (byte - s) as f32 / (e - s) as f32;
-            let off = p.width * if p.rtl { 1.0 - f } else { f };
-            return p.x + off;
-        }
+    caret_x_near(row, byte, None)
+}
+
+/// A boundary between RTL and LTR runs can have two visual positions.
+/// Keep the edge closest to the pointer or the previous keyboard step.
+pub fn caret_x_near(row: &VisualRow, byte: usize, preferred: Option<Pixels>) -> Pixels {
+    let mut edges = row
+        .pieces
+        .iter()
+        .filter(|piece| (piece.byte_range.start..=piece.byte_range.end).contains(&byte))
+        .map(|piece| piece_x(piece, byte));
+    match preferred {
+        Some(x) => edges.min_by(|a, b| (*a - x).abs().as_f32().total_cmp(&(*b - x).abs().as_f32())),
+        None => edges.next(),
     }
-    // Past the end (or empty row): right edge of the last piece.
-    row.pieces
-        .last()
-        .map(|p| p.x + p.width)
-        .unwrap_or_else(|| px(0.0))
+    .unwrap_or(row.width)
+}
+
+pub fn visual_step(row: &VisualRow, x: Pixels, right: bool) -> Option<(usize, Pixels, bool)> {
+    let tolerance = px(0.01);
+    let piece = if right {
+        row.pieces
+            .iter()
+            .find(|p| p.width > tolerance && p.x + p.width > x + tolerance)
+    } else {
+        row.pieces
+            .iter()
+            .rev()
+            .find(|p| p.width > tolerance && p.x < x - tolerance)
+    }?;
+    let edge = if right {
+        piece.x + piece.width
+    } else {
+        piece.x
+    };
+    let byte = if right != piece.rtl {
+        piece.byte_range.end
+    } else {
+        piece.byte_range.start
+    };
+    Some((byte, edge, piece.rtl))
 }
 
 /// Map a row-local visual x back to a logical byte offset.
 /// Edges are considered in paint order; on exact ties `prefer_next`
 /// picks the visually-right edge.
 pub fn byte_for_x(row: &VisualRow, x: Pixels, prefer_next: bool) -> usize {
+    if let Some(piece) = row.pieces.iter().find(|p| p.x < x && x < p.x + p.width) {
+        let midpoint = piece.x + piece.width / 2.0;
+        let right = x > midpoint || (x == midpoint && prefer_next);
+        return if right != piece.rtl {
+            piece.byte_range.end
+        } else {
+            piece.byte_range.start
+        };
+    }
     let mut best_byte = 0usize;
     let mut best_dist: Option<Pixels> = None;
     let mut consider = |byte: usize, edge: Pixels| {
@@ -306,82 +329,154 @@ pub struct VisualPaint {
     pub raw: Option<ShapedLine>,
 }
 
-/// Edge-exact tiles for an already-visual line: each grapheme's left edge
-/// is its glyph-start x; its right edge is the visual start of its logical
-/// predecessor (the row's `width` for the logical first), so the tiles
-/// cover `[0, width]` exactly and boundary carets land on true edges.
-fn edge_tiled_row(
-    graphemes: &[(usize, usize)],
-    lefts: &[Pixels],
-    width: Pixels,
-    text: &str,
-) -> VisualRow {
-    let n = graphemes.len();
-    let mut pieces = Vec::with_capacity(n);
-    // Visual order: logical last (leftmost) → logical first (rightmost).
-    for (i, (s, e)) in graphemes.iter().enumerate().rev() {
-        let left = lefts[i];
-        let right = if i == 0 {
-            width
-        } else {
-            lefts[i - 1]
-        };
-        let rtl = is_rtl_char(text[*s..].chars().next().unwrap_or(' '));
-        pieces.push(VisualPiece {
-            byte_range: *s..*e,
-            x: left,
-            width: right - left,
-            rtl,
-        });
+/// Use shaped glyph positions for hit testing on a line already in visual
+/// order. A glyph cluster can span multiple graphemes (e.g. a ligature);
+/// share that cluster's advance between those graphemes.
+fn shaped_visual_row(shaped: &ShapedLine, paragraph_rtl: Option<bool>) -> VisualRow {
+    let order = visual_order(&shaped.text, paragraph_rtl);
+    let graphemes = grapheme_ranges(&shaped.text, 0);
+    let mut cluster_lefts = BTreeMap::<usize, Pixels>::new();
+    for glyph in shaped.runs.iter().flat_map(|run| run.glyphs.iter()) {
+        let i = graphemes.partition_point(|(start, _)| *start <= glyph.index);
+        let start = graphemes[i - 1].0;
+        cluster_lefts
+            .entry(start)
+            .and_modify(|left| *left = (*left).min(glyph.position.x))
+            .or_insert(glyph.position.x);
+    }
+
+    let mut slots = Vec::with_capacity(order.len());
+    for (range, rtl) in order {
+        let cluster = cluster_lefts
+            .range(..=range.start)
+            .next_back()
+            .or_else(|| cluster_lefts.first_key_value())
+            .map(|(&start, &x)| (start, x));
+        slots.push((range, rtl, cluster));
+    }
+
+    let width = shaped.width();
+    let mut pieces = Vec::with_capacity(slots.len());
+    let mut clusters = slots.chunk_by(|a, b| a.2 == b.2).peekable();
+    let mut left = px(0.0);
+    while let Some(cluster) = clusters.next() {
+        let right = clusters
+            .peek()
+            .and_then(|next| next[0].2.map(|(_, x)| x))
+            .unwrap_or(width)
+            .clamp(left, width);
+        let advance = (right - left) / cluster.len() as f32;
+        for (i, (range, rtl, _)) in cluster.iter().enumerate() {
+            pieces.push(VisualPiece {
+                byte_range: range.clone(),
+                x: left + advance * i as f32,
+                width: advance,
+                rtl: *rtl,
+            });
+        }
+        left = right;
     }
     VisualRow { width, pieces }
 }
 
-pub fn shaped_visual_pieces(shaped: &ShapedLine) -> VisualPaint {
-    let text: &str = &shaped.text;
-    // Detection: does the engine place bytes in visual order already? For
-    // real RTL shaping each grapheme span decreases (except one wrap-around
-    // span); NoopTextSystem is strictly increasing, so tests stay uniform.
-    let has_rtl = text.chars().any(is_rtl_char);
-    let mut decreasing = 0u32;
-    for (i, ch) in text.char_indices() {
-        let e = i + ch.len_utf8();
-        let (x0, x1) = (
-            shaped.x_for_index(i).as_f32(),
-            shaped.x_for_index(e).as_f32(),
-        );
-        if x1 < x0 - 0.5 {
-            decreasing += 1;
-        }
+/// Keep the paragraph direction on a wrapped row that starts with a
+/// different script. The direction mark is only an input to shaping.
+pub fn layout_in_paragraph(
+    system: &WindowTextSystem,
+    text: SharedString,
+    size: Pixels,
+    runs: &[TextRun],
+    rtl: bool,
+) -> Arc<LineLayout> {
+    if text.is_empty() || is_rtl_paragraph(&text) == rtl {
+        return system.layout_line(text, size, runs, None);
     }
-    if has_rtl && decreasing > 0 {
-        // Already visual: keep the row's own geometry for caret/hit tests
-        // (grapheme tiles built from real spans) and paint the line as-is.
-        //
-        // Edge-exact tiling: x_for_index(boundary) reports each glyph's
-        // visual *start*, so the boundary at logical 0 would sit one glyph
-        // short of the row's right edge. We pin the logical first grapheme's
-        // right edge to `width` and let each other grapheme's right edge be
-        // its logical predecessor's visual start — the tiles then cover
-        // [0, width] exactly and Home (byte 0) lands on the right edge,
-        // End (byte len) on the left edge.
-        let graphemes = grapheme_ranges(text, 0);
-        let n = graphemes.len();
-        let mut lefts = Vec::with_capacity(n);
-        for (s, e) in &graphemes {
-            let x0 = shaped.x_for_index(*s);
-            let x1 = shaped.x_for_index(*e);
-            lefts.push(if x1 < x0 { x1 } else { x0 });
-        }
-        let width = shaped.width();
-        let vrow = edge_tiled_row(&graphemes, &lefts, width, text);
+
+    let mark = if rtl { '\u{200f}' } else { '\u{200e}' };
+    let len = mark.len_utf8();
+    let mut marked_runs = Vec::with_capacity(runs.len() + 1);
+    marked_runs.push(TextRun {
+        len,
+        ..runs[0].clone()
+    });
+    marked_runs.extend_from_slice(runs);
+    let marked = SharedString::from(format!("{mark}{text}"));
+    let layout = system.layout_line(marked, size, &marked_runs, None);
+    Arc::new(LineLayout {
+        font_size: layout.font_size,
+        width: layout.width,
+        ascent: layout.ascent,
+        descent: layout.descent,
+        len: text.len(),
+        runs: layout
+            .runs
+            .iter()
+            .filter_map(|run| {
+                let glyphs: gpui::ShapedGlyphs = run
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| glyph.index >= len)
+                    .cloned()
+                    .map(|mut glyph| {
+                        glyph.index -= len;
+                        glyph
+                    })
+                    .collect();
+                (!glyphs.is_empty()).then_some(gpui::ShapedRun {
+                    font_id: run.font_id,
+                    glyphs,
+                })
+            })
+            .collect(),
+    })
+}
+
+pub fn shape_in_paragraph(
+    system: &WindowTextSystem,
+    text: SharedString,
+    size: Pixels,
+    runs: &[TextRun],
+    rtl: bool,
+) -> ShapedLine {
+    let mut shaped = system.shape_line(text.clone(), size, runs, None);
+    if !text.is_empty() && rtl != is_rtl_paragraph(&text) {
+        *shaped = layout_in_paragraph(system, text, size, runs, rtl);
+    }
+    shaped
+}
+
+pub fn shaped_visual_pieces(shaped: &ShapedLine) -> VisualPaint {
+    shaped_visual_pieces_in_paragraph(shaped, None)
+}
+
+pub fn shaped_visual_pieces_in_paragraph(
+    shaped: &ShapedLine,
+    paragraph_rtl: Option<bool>,
+) -> VisualPaint {
+    let text: &str = &shaped.text;
+    // The test shaper emits glyphs in logical order with increasing x.
+    // Native shapers already position RTL glyphs visually. Look at the
+    // glyphs directly: `x_for_index` assumes ascending source byte indices.
+    let mut previous = None;
+    let already_visual = (paragraph_rtl == Some(true) || text.chars().any(is_rtl_char))
+        && shaped
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .any(|glyph| {
+                let current = (glyph.index, glyph.position.x);
+                previous.replace(current).is_some_and(|(index, x)| {
+                    glyph.index < index || (glyph.index > index && glyph.position.x < x - px(0.5))
+                })
+            });
+    if already_visual {
         return VisualPaint {
-            vrow,
+            vrow: shaped_visual_row(shaped, paragraph_rtl),
             pieces: Vec::new(),
             raw: Some(shaped.clone()),
         };
     }
-    let order = visual_order(text);
+    let order = visual_order(text, paragraph_rtl);
     if order.is_empty() {
         return VisualPaint {
             vrow: VisualRow {
@@ -456,35 +551,6 @@ mod tests {
     }
 
     #[test]
-    fn edge_tiled_rtl_caret_lands_on_true_edges() {
-        // Real-engine-style visual positions for "یسراف تست" reversed:
-        // graphemes (2 bytes each) with decreasing visual starts, final
-        // boundary wrapping to 0; width 100.
-        let graphemes: Vec<(usize, usize)> = (0..=8).step_by(2).map(|s| (s, s + 2)).collect();
-        // lefts (logical order, visual starts decreasing):
-        let lefts = [
-            px(90.0), // byte 0..2 (rightmost grapheme)
-            px(70.0),
-            px(50.0),
-            px(30.0),
-            px(0.0), // byte 8..10 (leftmost grapheme)
-        ];
-        let row = edge_tiled_row(&graphemes, &lefts, px(100.0), "٠١٢٣٤٥٦٧٨٩");
-        // Logical first grapheme must stretch to the right edge (width).
-        assert_eq!(row.pieces[4].byte_range, 0..2);
-        assert_eq!(row.pieces[4].x, px(90.0));
-        assert_eq!(row.pieces[4].width, px(10.0));
-        // Logical last grapheme sits leftmost at x=0.
-        assert_eq!(row.pieces[0].byte_range, 8..10);
-        assert_eq!(row.pieces[0].x, px(0.0));
-        // Home (byte 0) → visual right edge; End (byte 10) → visual left.
-        assert_eq!(caret_x(&row, 0), px(100.0));
-        assert_eq!(caret_x(&row, 10), px(0.0));
-        // A mid boundary (byte 4, end of grapheme 1) sits at 70.
-        assert_eq!(caret_x(&row, 4), px(70.0));
-    }
-
-    #[test]
     fn pure_rtl_row_reverses_graphemes() {
         // "سلام" = 4 graphemes, 2 bytes each; visual order is the reverse.
         let row = layout_visual_row("سلام", &|i| xs("سلام", i));
@@ -543,7 +609,10 @@ mod tests {
         // rightmost 10px quads → x in [20,40].
         let quads = selection_quads(&row, 0, 4);
         assert_eq!(quads.len(), 2);
-        let mut flat: Vec<f32> = quads.iter().flat_map(|(a, b)| [a.as_f32(), b.as_f32()]).collect();
+        let mut flat: Vec<f32> = quads
+            .iter()
+            .flat_map(|(a, b)| [a.as_f32(), b.as_f32()])
+            .collect();
         flat.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert_eq!(flat, vec![20.0, 30.0, 30.0, 40.0]);
     }

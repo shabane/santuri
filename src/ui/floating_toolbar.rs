@@ -9,9 +9,12 @@
 //! selected text instead of docked at the top of the page. It disappears
 //! the moment the selection collapses.
 
-use gpui::{App, Context, Div, Entity, Role, div, prelude::*, px};
+use gpui::{
+    App, Context, Div, Entity, FontWeight, PathBuilder, Role, canvas, div, point, prelude::*, px,
+};
 
-use crate::theme::{color, pt, r#type, radius};
+use crate::theme::r#type::TextTokens;
+use crate::theme::{color::Palette, font, pt, radius};
 use crate::ui::editor::Editor;
 use crate::ui::icons;
 
@@ -33,19 +36,19 @@ const TOOLS: &[(Tool, Option<&str>, &str)] = &[
     (Tool::Italic, Some("I"), "Italic"),
     (Tool::Link, None, "Add link"),
     (Tool::H1, Some("T"), "Heading 1"),
-    (Tool::H2, Some("t"), "Heading 2"),
+    (Tool::H2, Some("T"), "Heading 2"),
     (Tool::List, None, "Bullet list"),
     (Tool::Code, None, "Inline code"),
     (Tool::Quote, None, "Blockquote"),
 ];
 
-fn tool_icon(tool: Tool) -> gpui::Svg {
+fn tool_icon(tool: Tool, colors: Palette) -> gpui::Svg {
     match tool {
-        Tool::Link => icons::link(color::on_toolbar()),
-        Tool::List => icons::list(color::on_toolbar()),
-        Tool::Code => icons::code(color::on_toolbar()),
-        Tool::Quote => icons::quote(color::on_toolbar()),
-        _ => icons::more(color::on_toolbar()),
+        Tool::Link => icons::link(colors.on_toolbar),
+        Tool::List => icons::list(colors.on_toolbar),
+        Tool::Code => icons::code(colors.on_toolbar),
+        Tool::Quote => icons::quote(colors.on_toolbar),
+        _ => icons::more(colors.on_toolbar),
     }
 }
 
@@ -64,34 +67,36 @@ pub fn apply(editor: &Entity<Editor>, tool: Tool, cx: &mut App) {
 }
 
 /// The chip. Caller (Editor) decides visibility via `has_selection()`.
-/// TODO(stitch): replace text glyphs with `svg()` icons + restore the caret.
-pub fn render_toolbar(editor: &Entity<Editor>, _cx: &mut Context<Editor>) -> Div {
+pub fn render_toolbar(editor: &Entity<Editor>, _cx: &mut Context<Editor>, colors: Palette) -> Div {
     let mut row = div()
+        .relative()
         .flex()
         .flex_row()
         .items_center()
         .self_start()
         .gap(px(pt::XS))
         .rounded(px(radius::DEFAULT))
-        .bg(color::toolbar())
+        .bg(colors.toolbar)
+        .shadow_lg()
         .px(px(pt::SM))
         .py(px(pt::XS));
     for (i, (tool, glyph, label)) in TOOLS.iter().enumerate() {
         let editor = editor.clone();
         let tool = *tool;
-        let big = matches!(tool, Tool::Bold | Tool::H1);
         // Divider between link and H1, mirroring Stitch's `w-px` rule.
         if matches!(tool, Tool::H1) {
             row = row.child(
                 div()
                     .w(px(1.0))
                     .h(px(16.0))
-                    .bg(color::on_toolbar())
+                    .mx(px(2.0))
+                    .bg(colors.on_toolbar)
                     .opacity(0.2),
             );
         }
         let mut btn = div()
             .id(("tool", i))
+            .debug_selector(move || format!("tool-{i}").into())
             .role(Role::Button)
             .aria_label(*label)
             .flex()
@@ -99,26 +104,60 @@ pub fn render_toolbar(editor: &Entity<Editor>, _cx: &mut Context<Editor>) -> Div
             .justify_center()
             .size(px(28.0))
             .rounded(px(radius::SM))
-            .text_color(color::on_toolbar())
+            .text_color(colors.on_toolbar)
             .cursor_pointer()
-            .hover(|s| s.bg(color::container()));
-        // Stitch mixes letters (B / I / T / t) with glyph icons.
+            .hover(|s| s.bg(colors.toolbar_hover));
+        btn = match tool {
+            Tool::Bold => btn.label_lg(),
+            Tool::Italic => btn
+                .font_family(font::BODY)
+                .text_size(px(16.0))
+                .line_height(px(24.0))
+                .font_weight(FontWeight::NORMAL)
+                .italic(),
+            Tool::H1 => btn.title_md(),
+            Tool::H2 => btn.label_sm(),
+            _ => btn,
+        };
         btn = match glyph {
-            Some(g) => btn
-                .text_size(px(if big {
-                    r#type::LABEL_SIZE
-                } else {
-                    r#type::LABEL_SM
-                }))
-                .child(g.to_string()),
-            None => btn.child(tool_icon(tool).w(px(16.)).h(px(16.))),
+            Some(glyph) => btn.child(*glyph),
+            None => btn.child(tool_icon(tool, colors).w(px(18.0)).h(px(18.0))),
         };
         let editor_c = editor.clone();
-        row = row.child(btn.on_click(
-            move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut App| {
+        // Mouse *down*, not click: the chip is removed as soon as the edit
+        // applies (selection collapses/format changes), and a re-render
+        // between down and up would swallow an `on_click`.
+        row = row.child(btn.on_mouse_down(
+            gpui::MouseButton::Left,
+            move |_: &gpui::MouseDownEvent, _: &mut gpui::Window, cx: &mut App| {
                 apply(&editor_c, tool, cx);
             },
         ));
     }
-    row
+    row.child(
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(-4.0))
+            .flex()
+            .justify_center()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        let mut caret = PathBuilder::fill();
+                        caret.move_to(bounds.origin);
+                        caret.line_to(point(bounds.right(), bounds.top()));
+                        caret.line_to(point(bounds.center().x, bounds.bottom()));
+                        caret.close();
+                        if let Ok(path) = caret.build() {
+                            window.paint_path(path, colors.toolbar);
+                        }
+                    },
+                )
+                .w(px(8.0))
+                .h(px(4.0)),
+            ),
+    )
 }

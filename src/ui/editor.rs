@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Div, Element, ElementId, ElementInputHandler,
@@ -26,13 +27,57 @@ use gpui::{
 
 use crate::Root;
 use crate::hugo::{Frontmatter, OpenDoc};
-use crate::{BoldSel, CopySel, CutSel, ItalicSel, PasteSel, RedoDoc, SaveDoc, SelectAll, UndoDoc};
-use crate::theme::{color, pt, r#type};
+use crate::{BoldSel, CopySel, CutSel, ItalicSel, PasteSel, RedoDoc, SaveDoc, SelectAll, ToggleMarkdown, UndoDoc};
+use crate::theme::{color::Palette, font, pt, radius, r#type};
 
-use super::{bidi, floating_toolbar, inline_inserter, markdown::{self, LineView}};
+use super::italic::ItalicGlyphs;
+use super::{bidi, floating_toolbar, inline_inserter, markdown::{self, Block, LineView}};
 
 /// Debounce from ADR-004.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Fenced code blocks paint tighter and monospaced, like the Hugo output.
+const CODE_FONT_SIZE: f32 = 16.0;
+const CODE_LINE_H: f32 = 26.0;
+
+/// Distance the floating selection chip is lifted above its row so it
+/// floats without reflowing the text (chip height + a small gap).
+const TOOLBAR_OFFSET: f32 = 40.0;
+
+fn mono_font(mut base: gpui::Font) -> gpui::Font {
+    base.family = font::MONO.into();
+    base
+}
+
+fn prose_font(mut base: gpui::Font, block: Block) -> gpui::Font {
+    base.family = font::BODY.into();
+    base.weight = if matches!(block, Block::Heading(_)) {
+        gpui::FontWeight::SEMIBOLD
+    } else {
+        gpui::FontWeight::NORMAL
+    };
+    base
+}
+
+fn block_metrics(block: Block) -> (Pixels, Pixels) {
+    let (size, height) = match block {
+        Block::Heading(1) => (r#type::HEADLINE_LG_SIZE, r#type::HEADLINE_LG_LINE),
+        Block::Heading(2) => (r#type::HEADLINE_MD_SIZE, r#type::HEADLINE_MD_LINE),
+        _ => (r#type::BODY_SIZE, r#type::BODY_LINE),
+    };
+    (px(size), px(height))
+}
+
+fn block_inset(block: Block, markers_visible: bool) -> Pixels {
+    if markers_visible {
+        return px(0.0);
+    }
+    match block {
+        Block::Bullet | Block::Quote => px(pt::LG),
+        Block::Ordered(number) => px(pt::LG + 12.0 * number.checked_ilog10().unwrap_or(0) as f32),
+        _ => px(0.0),
+    }
+}
 
 /// Body position: (line index, char column).
 type Pos = (usize, usize);
@@ -87,9 +132,13 @@ pub struct Editor {
     anchor: Option<Pos>,
     field: Field,
     desired_col: usize,
+    vertical_x: Option<Pixels>,
+    caret_affinity: Option<(RowKey, Pixels)>,
     dirty: bool,
     save_seq: u64,
     focus_needed: bool,
+    /// Show raw markdown markers instead of hiding them.
+    show_markdown: bool,
     /// Expanded (`×/img/code/…`) vs collapsed (`+`) block inserter (Phase 4).
     inserter_open: bool,
     /// Per-row hit-test geometry, stored by `BodyRow::paint` and read by
@@ -113,7 +162,7 @@ pub struct Editor {
     /// Active IME composition: (line or None for title, byte range).
     /// Cleared by any direct edit (see `checkpoint`).
     marked: Option<(Option<usize>, Range<usize>)>,
-    /// Bounded undo stack; `h_idx` is the current position.
+    /// Undo snapshots, with the live state at `h_idx` saved on the first undo.
     history: Vec<Snap>,
     h_idx: usize,
     last_op: Option<(OpKind, Instant)>,
@@ -134,9 +183,12 @@ impl Editor {
             anchor: None,
             field: Field::Body,
             desired_col: 0,
+            vertical_x: None,
+            caret_affinity: None,
             dirty: false,
             save_seq: 0,
             focus_needed: false,
+            show_markdown: false,
             inserter_open: false,
             row_geoms: HashMap::new(),
             dragging: false,
@@ -157,6 +209,15 @@ impl Editor {
     /// Load a document (called by `Root::open_file`).
     pub fn open(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
         let mut lines: Vec<String> = doc.body.lines().map(str::to_string).collect();
+        if doc.body.ends_with('\n')
+            && lines.last().is_some_and(|line| {
+                markdown::hard_break_suffix(line) > 0
+                    && markdown::block_content(line).0 == Block::Text
+            })
+            && markdown::line_kinds(&lines).last() == Some(&markdown::LineKind::Text)
+        {
+            lines.push(String::new());
+        }
         if lines.is_empty() {
             lines.push(String::new());
         }
@@ -169,10 +230,11 @@ impl Editor {
         self.anchor = None;
         self.field = Field::Body;
         self.desired_col = 0;
+        self.vertical_x = None;
+        self.caret_affinity = None;
         self.dirty = false;
         self.focus_needed = true;
-        // Fresh undo stack anchored at the just-opened state.
-        self.history = vec![self.snap()];
+        self.history.clear();
         self.h_idx = 0;
         self.last_op = None;
         self.marked = None;
@@ -221,17 +283,20 @@ impl Editor {
         if coalesce {
             return;
         }
-        self.history.truncate(self.h_idx + 1);
+        self.history.truncate(self.h_idx);
         self.history.push(self.snap());
         if self.history.len() > 100 {
             self.history.remove(0);
         }
-        self.h_idx = self.history.len() - 1;
+        self.h_idx = self.history.len();
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         if self.h_idx == 0 || self.history.is_empty() {
             return;
+        }
+        if self.h_idx == self.history.len() {
+            self.history.push(self.snap());
         }
         self.h_idx -= 1;
         let snap = self.history[self.h_idx].clone();
@@ -278,21 +343,52 @@ impl Editor {
 
     /// Used by render to decide toolbar visibility.
     fn has_selection(&self) -> bool {
-        self.anchor.is_some_and(|a| a != self.cursor)
+        self.norm_range().is_some()
+    }
+
+    fn position(&self) -> Pos {
+        if self.field == Field::Title {
+            (0, self.title_cursor)
+        } else {
+            self.cursor
+        }
+    }
+
+    fn set_position(&mut self, pos: Pos) {
+        self.vertical_x = None;
+        self.caret_affinity = None;
+        if self.field == Field::Title {
+            self.title_cursor = pos.1;
+        } else {
+            self.cursor = pos;
+            self.desired_col = pos.1;
+        }
+    }
+
+    fn extend_selection(&mut self, extend: bool) {
+        if extend {
+            self.anchor = self.anchor.or(Some(self.position()));
+        } else {
+            self.anchor = None;
+        }
     }
 
     fn norm_range(&self) -> Option<(Pos, Pos)> {
         let a = self.anchor?;
-        if a == self.cursor {
+        let cursor = self.position();
+        if a == cursor {
             return None;
         }
-        Some(if a < self.cursor { (a, self.cursor) } else { (self.cursor, a) })
+        Some((a.min(cursor), a.max(cursor)))
     }
 
     fn selected_text(&self) -> String {
         let Some((s, e)) = self.norm_range() else {
             return String::new();
         };
+        if self.field == Field::Title {
+            return self.title[byte_col(&self.title, s.1)..byte_col(&self.title, e.1)].to_string();
+        }
         if s.0 == e.0 {
             let (_, after_s) = split_at(&self.lines[s.0], s.1);
             let (mid, _) = split_at(after_s, e.1 - s.1);
@@ -314,9 +410,13 @@ impl Editor {
     /// Delete the selection; returns true when something was deleted.
     fn delete_selection(&mut self) -> bool {
         let Some((s, e)) = self.norm_range() else {
+            self.anchor = None;
             return false;
         };
-        if s.0 == e.0 {
+        if self.field == Field::Title {
+            let range = byte_col(&self.title, s.1)..byte_col(&self.title, e.1);
+            self.title.replace_range(range, "");
+        } else if s.0 == e.0 {
             let line = &mut self.lines[s.0];
             let (pre, _) = split_at(line, s.1);
             let (_, post) = split_at(line, e.1);
@@ -327,7 +427,7 @@ impl Editor {
             let joined = format!("{pre}{post}");
             self.lines.splice(s.0..=e.0, [joined]);
         }
-        self.cursor = s;
+        self.set_position(s);
         self.anchor = None;
         true
     }
@@ -343,10 +443,57 @@ impl Editor {
         if self.path.is_none() || self.field != Field::Body {
             return;
         }
-        self.checkpoint(OpKind::Structural);
-        if self.norm_range().is_some() {
-            let sel = self.selected_text();
-            let (s, _) = self.norm_range().unwrap();
+        if let Some((mut s, mut e)) = self.norm_range() {
+            let selected = self.selected_text();
+            let mut sel = selected.as_str();
+            if s.0 == e.0 && before == after && matches!(before, "*" | "**") {
+                sel = selected.trim();
+                if sel.is_empty() {
+                    return;
+                }
+                // Markdown emphasis delimiters must touch the text.
+                s.1 += selected.chars().take_while(|c| c.is_whitespace()).count();
+                e.1 -= selected.chars().rev().take_while(|c| c.is_whitespace()).count();
+            }
+            self.checkpoint(OpKind::Structural);
+            self.anchor = Some(s);
+            self.cursor = e;
+            // Toggle off when the selection already carries the markers:
+            // either the selection *is* `**text**`, or the markers hug it
+            // (`**|text|**`). Without this, pressing B twice nests strong
+            // (`****text****`) and leaks markers into the display.
+            if !before.is_empty() && !after.is_empty() {
+                if sel.len() >= before.len() + after.len()
+                    && sel.starts_with(before)
+                    && sel.ends_with(after)
+                {
+                    let inner = sel[before.len()..sel.len() - after.len()].to_string();
+                    self.delete_selection();
+                    self.insert_at_cursor(&inner, cx);
+                    self.anchor = Some(s);
+                    self.after_edit(cx);
+                    return;
+                }
+                if s.0 == e.0 {
+                    let line = self.lines[s.0].clone();
+                    let sb = byte_col(&line, s.1);
+                    let eb = byte_col(&line, e.1);
+                    if sb >= before.len()
+                        && line[..sb].ends_with(before)
+                        && line[eb..].starts_with(after)
+                    {
+                        let mut joined = String::with_capacity(line.len());
+                        joined.push_str(&line[..sb - before.len()]);
+                        joined.push_str(&line[sb..eb]);
+                        joined.push_str(&line[eb + after.len()..]);
+                        self.lines[s.0] = joined;
+                        self.cursor = (s.0, s.1 - before.chars().count());
+                        self.anchor = Some((s.0, e.1 - after.chars().count()));
+                        self.after_edit(cx);
+                        return;
+                    }
+                }
+            }
             self.delete_selection();
             let replacement = format!("{before}{sel}{after}");
             self.insert_at_cursor(&replacement, cx);
@@ -357,6 +504,8 @@ impl Editor {
             self.anchor = Some(s);
             self.cursor = end_pos;
         } else {
+            self.checkpoint(OpKind::Structural);
+            self.anchor = None;
             self.insert_at_cursor(&format!("{before}{after}"), cx);
             // Put the caret between the markers.
             let (l, c) = self.cursor;
@@ -367,60 +516,68 @@ impl Editor {
 
     // ---------- keyboard ----------
 
-    fn handle_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.path.is_none() {
             return;
         }
-        if ev.is_held {
-            return;
-        }
         let ks = &ev.keystroke;
-        // All modified shortcuts live in the keymap (`actions!` + `bind_keys`
-        // in `main.rs`) so each fires exactly once. This handler deals only
-        // with unmodified navigation / editing keys — never text: committed
-        // characters arrive through `EntityInputHandler`, and inserting
-        // `key_char` here as well would type every character twice.
-        if ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt {
-            return;
-        }
-        // NOTE: printable text is deliberately NOT inserted here. Committed
-        // text (plain typing and IME compositions alike) arrives through
-        // `EntityInputHandler::replace_text_in_range`, which is fed by
-        // `window.handle_input` in `BodyRow::paint`. Inserting `key_char`
-        // here as well would type every character twice.
-        let shift = ks.modifiers.shift;
-        match ks.key.as_str() {
-            "backspace" => self.backspace(cx),
-            "delete" => self.delete(cx),
-            "enter" => self.insert_newline(cx),
-            "tab" => {
-                if shift {
-                    self.field = Field::Title;
-                    self.anchor = None;
-                    cx.notify();
-                } else if self.field == Field::Title {
-                    self.field = Field::Body;
-                    self.anchor = None;
-                    cx.notify();
-                } else {
-                    // Programmatic insert (Tab never arrives as IME text).
-                    self.insert_text("  ", cx);
+        let mods = &ks.modifiers;
+        let key = ks.key.as_str();
+        let shift = mods.shift;
+        let mac = cfg!(target_os = "macos");
+        let word = !mods.platform
+            && if mac {
+                mods.alt && !mods.control
+            } else {
+                mods.control && !mods.alt
+            };
+        if key == "enter" && !mods.alt && (mods.control || (mac && mods.platform)) {
+            self.insert_newline(true, cx);
+        } else if word {
+            match key {
+                "left" | "right" => self.move_horizontal(key == "right", true, shift),
+                "up" | "down" => self.move_paragraph(key == "down", shift),
+                "home" | "end" => self.move_to_edge(key == "end", true, shift),
+                "backspace" | "delete" => self.delete_word(key == "delete", cx),
+                _ => return,
+            }
+        } else if mac && mods.platform && !mods.control && !mods.alt {
+            match key {
+                "left" | "right" => {
+                    self.move_to_edge((key == "right") != self.active_line_is_rtl(), false, shift)
                 }
+                "up" | "down" => self.move_to_edge(key == "down", true, shift),
+                _ => return,
             }
-            "escape" => {
-                self.anchor = None;
-                cx.notify();
+        } else {
+            if mods.platform || mods.control || mods.alt {
+                return;
             }
-            "left" => self.move_by(0, -1, shift, cx),
-            "right" => self.move_by(0, 1, shift, cx),
-            "up" => self.move_by(-1, 0, shift, cx),
-            "down" => self.move_by(1, 0, shift, cx),
-            "home" => self.move_home(shift, cx),
-            "end" => self.move_end(shift, cx),
-            // Intentionally no catch-all: unhandled keys (incl. printable
-            // characters) are left for the input method / keymap.
-            _ => {}
+            // Printable text is committed by EntityInputHandler.
+            match key {
+                "backspace" => self.backspace(cx),
+                "delete" => self.delete(cx),
+                "enter" => self.insert_newline(false, cx),
+                "tab" if !ev.is_held => {
+                    if shift || self.field == Field::Title {
+                        self.field = if shift { Field::Title } else { Field::Body };
+                        self.anchor = None;
+                    } else {
+                        self.insert_text("  ", cx);
+                    }
+                }
+                "escape" => self.anchor = None,
+                "left" | "right" => self.move_horizontal(key == "right", false, shift),
+                "up" | "down" => self.move_vertical(if key == "up" { -1 } else { 1 }, shift),
+                "pageup" | "pagedown" => self.move_page(key == "pagedown", shift),
+                "home" | "end" => self.move_to_edge(key == "end", false, shift),
+                _ => return,
+            }
         }
+        self.reveal_caret();
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn focus_me(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -436,6 +593,13 @@ impl Editor {
     }
 
     fn insert_at_cursor(&mut self, text: &str, _cx: &mut Context<Self>) {
+        if self.field == Field::Title {
+            let text = text.replace(['\r', '\n'], "");
+            let byte = byte_col(&self.title, self.title_cursor);
+            self.title.insert_str(byte, &text);
+            self.title_cursor += text.chars().count();
+            return;
+        }
         let (l, c) = self.cursor;
         // Typing on an image-only line must not corrupt its Markdown.
         // Open a fresh paragraph below the picture instead.
@@ -484,14 +648,6 @@ impl Editor {
     }
 
     fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.field == Field::Title {
-            self.checkpoint(OpKind::Type);
-            let (pre, post) = split_at(&self.title, self.title_cursor);
-            self.title = format!("{pre}{text}{post}");
-            self.title_cursor += text.chars().count();
-            self.after_edit(cx);
-            return;
-        }
         self.checkpoint(OpKind::Type);
         self.delete_selection();
         self.insert_at_cursor(text, cx);
@@ -500,10 +656,14 @@ impl Editor {
 
     fn backspace(&mut self, cx: &mut Context<Self>) {
         if self.field == Field::Title {
-            if self.title_cursor == 0 {
+            if self.title_cursor == 0 && !self.has_selection() {
                 return;
             }
             self.checkpoint(OpKind::Type);
+            if self.delete_selection() {
+                self.after_edit(cx);
+                return;
+            }
             let (pre, post) = split_at(&self.title, self.title_cursor);
             let mut chars: Vec<char> = pre.chars().collect();
             chars.pop();
@@ -529,10 +689,7 @@ impl Editor {
             self.lines[l] = format!("{}{}", chars.into_iter().collect::<String>(), post);
             self.cursor = (l, c - 1);
         } else if l > 0 {
-            let cur = self.lines.remove(l);
-            let prev_len = self.lines[l - 1].chars().count();
-            self.lines[l - 1].push_str(&cur);
-            self.cursor = (l - 1, prev_len);
+            self.join_with_next_line(l - 1);
         } else {
             return;
         }
@@ -542,10 +699,14 @@ impl Editor {
 
     fn delete(&mut self, cx: &mut Context<Self>) {
         if self.field == Field::Title {
-            if self.title_cursor >= self.title.chars().count() {
+            if self.title_cursor >= self.title.chars().count() && !self.has_selection() {
                 return;
             }
             self.checkpoint(OpKind::Type);
+            if self.delete_selection() {
+                self.after_edit(cx);
+                return;
+            }
             let (pre, post) = split_at(&self.title, self.title_cursor);
             let mut chars = post.chars();
             chars.next();
@@ -567,22 +728,62 @@ impl Editor {
             return;
         }
         let (l, c) = self.cursor;
-        let len = self.lines[l].chars().count();
+        let len = self.lines[l].chars().count() - self.hidden_hard_break(l);
         if c < len {
             let (pre, post) = split_at(&self.lines[l], c);
             let mut chars = post.chars();
             chars.next();
             self.lines[l] = format!("{pre}{}", chars.collect::<String>());
         } else if l + 1 < self.lines.len() {
-            let next = self.lines.remove(l + 1);
-            self.lines[l].push_str(&next);
+            self.join_with_next_line(l);
         } else {
             return;
         }
         self.after_edit(cx);
     }
 
-    fn insert_newline(&mut self, cx: &mut Context<Self>) {
+    fn hard_break_at(&self, line: usize) -> usize {
+        if let Some(view) = self.line_view(line) {
+            return view.hard_break;
+        }
+        let source = &self.lines[line];
+        let suffix = markdown::hard_break_suffix(source);
+        if suffix > 0
+            && markdown::block_content(source).0 == Block::Text
+            && self.lines.get(line + 1).is_some_and(|next| {
+                markdown::block_content(next).0 == Block::Text
+                    && markdown::parse_image_block(next).is_none()
+            })
+        {
+            let kinds = markdown::line_kinds(&self.lines);
+            if kinds[line] == markdown::LineKind::Text
+                && kinds[line + 1] == markdown::LineKind::Text
+            {
+                return suffix;
+            }
+        }
+        0
+    }
+
+    fn hidden_hard_break(&self, line: usize) -> usize {
+        if self.show_markdown {
+            0
+        } else {
+            self.hard_break_at(line)
+        }
+    }
+
+    fn join_with_next_line(&mut self, line: usize) {
+        let suffix = self.hard_break_at(line);
+        let end = self.lines[line].len() - suffix;
+        let next = self.lines.remove(line + 1);
+        self.lines[line].truncate(end);
+        let col = self.lines[line].chars().count();
+        self.lines[line].push_str(&next);
+        self.set_position((line, col));
+    }
+
+    fn insert_newline(&mut self, hard: bool, cx: &mut Context<Self>) {
         if self.field == Field::Title {
             self.field = Field::Body;
             self.cursor = (0, 0);
@@ -603,7 +804,14 @@ impl Editor {
         }
         let (l, c) = self.cursor;
         let (pre, post) = split_at(&self.lines[l], c);
-        let (pre, post) = (pre.to_string(), post.to_string());
+        let (mut pre, post) = (pre.to_string(), post.to_string());
+        if hard
+            && markdown::line_kinds(&self.lines)[l] == markdown::LineKind::Text
+            && markdown::block_content(&self.lines[l]).0 == Block::Text
+            && markdown::hard_break_suffix(&pre) == 0
+        {
+            pre.push_str("  ");
+        }
         self.lines[l] = pre;
         self.lines.insert(l + 1, post.to_string());
         self.cursor = (l + 1, 0);
@@ -611,122 +819,338 @@ impl Editor {
         self.after_edit(cx);
     }
 
-    /// Arrow-key motion. On RTL lines left/right (and home/end) are
-    /// mirrored so the caret follows *visual* direction, matching the
-    /// right-aligned painting. Selection anchor logic is unchanged.
-    fn move_by(&mut self, dl: isize, dc: isize, extend: bool, cx: &mut Context<Self>) {
+    fn active_line_is_rtl(&self) -> bool {
         if self.field == Field::Title {
-            let dc = if is_rtl_line(&self.title) && dl == 0 {
-                -dc
-            } else {
-                dc
-            };
-            let len = self.title.chars().count() as isize;
-            let mut c = self.title_cursor as isize + dc + dl;
-            c = c.clamp(0, len);
-            self.title_cursor = c as usize;
-            cx.notify();
-            return;
+            is_rtl_line(&self.title)
+        } else {
+            let line = self.cursor.0;
+            is_rtl_line(
+                self.line_view(line)
+                    .map_or(&self.lines[line], |view| &view.display),
+            )
         }
-        if !extend {
-            self.anchor = None;
-        } else if self.anchor.is_none() {
-            self.anchor = Some(self.cursor);
+    }
+
+    fn line_end(&self, line: usize) -> usize {
+        if self.field == Field::Title {
+            self.title.chars().count()
+        } else if self.image_block(line).is_some() {
+            0
+        } else {
+            self.lines[line].chars().count() - self.hidden_hard_break(line)
         }
-        // Picture lines have no editable columns: ←/→ stays at 0, ↑/↓
-        // jumps lines. This keeps the caret out of `![alt](src)` source.
-        if self.lines.get(self.cursor.0).is_some_and(|s| markdown::parse_image_block(s).is_some()) {
-            if dl != 0 {
-                let nl = (self.cursor.0 as isize + dl)
-                    .clamp(0, self.lines.len() as isize - 1) as usize;
-                self.cursor = (nl, 0);
-                self.desired_col = 0;
-                cx.notify();
+    }
+
+    /// Horizontal motion follows the direction of the displayed paragraph.
+    fn horizontal_target(&self, forward: bool, word: bool) -> Pos {
+        let (line, col) = self.position();
+        let source = if self.field == Field::Title {
+            &self.title
+        } else {
+            &self.lines[line]
+        };
+        let view = (self.field == Field::Body)
+            .then(|| self.line_view(line))
+            .flatten();
+        let visible = view.map_or(source.as_str(), |v| v.display.as_str());
+        let source_byte = byte_col(source, col);
+        let byte = view.map_or(source_byte, |v| v.source_to_display(source_byte));
+        let target = if self.cursor_line_is_image() {
+            None
+        } else if word {
+            let words = visible.unicode_word_indices();
+            if forward {
+                words
+                    .map(|(i, w)| i + w.len())
+                    .find(|&i| i > byte)
+                    .or((byte < visible.len()).then_some(visible.len()))
             } else {
-                cx.notify();
+                words
+                    .take_while(|(i, _)| *i < byte)
+                    .last()
+                    .map(|(i, _)| i)
+                    .or((byte > 0).then_some(0))
+            }
+        } else if forward {
+            visible
+                .grapheme_indices(true)
+                .map(|(i, g)| i + g.len())
+                .find(|&i| i > byte)
+        } else {
+            visible
+                .grapheme_indices(true)
+                .take_while(|(i, _)| *i < byte)
+                .last()
+                .map(|(i, _)| i)
+        };
+        if let Some(target) = target {
+            let source_byte = view.map_or(target, |v| v.display_to_source(target));
+            return (line, source[..source_byte].chars().count());
+        }
+        if self.field == Field::Body {
+            if forward && line + 1 < self.lines.len() {
+                return (line + 1, 0);
+            }
+            if !forward && line > 0 {
+                return (line - 1, self.line_end(line - 1));
+            }
+        }
+        (line, if forward { self.line_end(line) } else { 0 })
+    }
+
+    fn move_horizontal(&mut self, right: bool, word: bool, extend: bool) {
+        let forward = right != self.active_line_is_rtl();
+        if (extend || !self.has_selection())
+            && let Some((key, target, x, rtl)) = self.mixed_script_step(right)
+        {
+            if word {
+                self.move_to(self.horizontal_target(right != rtl, true), extend);
+            } else {
+                self.move_to(target, extend);
+                self.caret_affinity = Some((key, x));
             }
             return;
         }
-        // Base direction follows the painted display text (markers stripped).
-        let rtl_here = self
-            .view_cache
-            .as_ref()
-            .and_then(|(_, v)| v.get(self.cursor.0))
-            .map(|view| is_rtl_line(&view.display))
-            .unwrap_or_else(|| {
-                self.lines
-                    .get(self.cursor.0)
-                    .map(|l| is_rtl_line(l))
-                    .unwrap_or(false)
+        let target = match self.norm_range() {
+            Some((start, end)) if !extend && !word => {
+                if forward {
+                    end
+                } else {
+                    start
+                }
+            }
+            _ => self.horizontal_target(forward, word),
+        };
+        self.move_to(target, extend);
+    }
+
+    fn mixed_script_step(&self, right: bool) -> Option<(RowKey, Pos, Pixels, bool)> {
+        let key = self.caret_row();
+        let (bounds, geometry) = self.row_geoms.get(&key)?;
+        if !geometry.pieces.iter().any(|piece| piece.rtl)
+            || !geometry.pieces.iter().any(|piece| !piece.rtl)
+        {
+            return None;
+        }
+        let origin = self.row_x_for_key(key, bounds, geometry, self.active_line_is_rtl());
+        let (byte, x, rtl) = bidi::visual_step(geometry, self.caret_window_x(key)? - origin, right)?;
+        let target = match key {
+            RowKey::Title => (0, self.title[..byte].chars().count()),
+            RowKey::Body { line, byte_start } => {
+                let source = self.line_view(line)?.display_to_source(byte_start + byte);
+                (line, self.lines[line][..source].chars().count())
+            }
+            RowKey::Image { .. } => return None,
+        };
+        Some((key, target, origin + x, rtl))
+    }
+
+    fn move_to(&mut self, target: Pos, extend: bool) {
+        self.extend_selection(extend);
+        self.set_position(target);
+        self.last_op = None;
+    }
+
+    fn move_to_edge(&mut self, end: bool, document: bool, extend: bool) {
+        let line = if document && self.field == Field::Body {
+            if end { self.lines.len() - 1 } else { 0 }
+        } else {
+            self.position().0
+        };
+        self.move_to((line, if end { self.line_end(line) } else { 0 }), extend);
+    }
+
+    fn move_paragraph(&mut self, forward: bool, extend: bool) {
+        let (line, col) = self.position();
+        let target = if self.field == Field::Title {
+            (0, if forward { self.line_end(0) } else { 0 })
+        } else if forward && line + 1 < self.lines.len() {
+            (line + 1, 0)
+        } else if forward {
+            (line, self.line_end(line))
+        } else {
+            (
+                if col == 0 {
+                    line.saturating_sub(1)
+                } else {
+                    line
+                },
+                0,
+            )
+        };
+        self.move_to(target, extend);
+    }
+
+    fn move_vertical(&mut self, lines: isize, extend: bool) {
+        if self.field == Field::Title {
+            self.move_to_edge(lines > 0, false, extend);
+            return;
+        }
+        let current = self.caret_row();
+        if let Some((bounds, _)) = self.row_geoms.get(&current) {
+            let current_y = bounds.center().y;
+            let next = self.row_geoms.iter()
+                .filter(|(key, (bounds, _))| {
+                    **key != RowKey::Title
+                        && if lines > 0 { bounds.center().y > current_y } else { bounds.center().y < current_y }
+                })
+                .min_by(|(_, (a, _)), (_, (b, _))| {
+                    (a.center().y - current_y).abs().as_f32().total_cmp(&(b.center().y - current_y).abs().as_f32())
+                })
+                .map(|(key, _)| *key);
+            if let Some(key) = next {
+                let x = self.vertical_x.or_else(|| self.caret_window_x(current));
+                if let Some(x) = x {
+                    self.move_to_row(key, x, extend);
+                    return;
+                }
+            }
+        }
+        let target = self
+            .cursor
+            .0
+            .saturating_add_signed(lines)
+            .min(self.lines.len() - 1);
+        let desired = self.desired_col;
+        self.move_to((target, desired.min(self.line_end(target))), extend);
+        self.desired_col = desired;
+    }
+
+    fn caret_row(&self) -> RowKey {
+        if self.field == Field::Title {
+            return RowKey::Title;
+        }
+        let (line, col) = self.cursor;
+        if self.image_block(line).is_some() {
+            return RowKey::Image { line };
+        }
+        let byte_start = self
+            .line_view(line)
+            .and_then(|view| {
+                let byte = view.source_to_display(byte_col(&self.lines[line], col));
+                let (_, _, rows) = self.wrap_cache.as_ref()?;
+                let rows = rows.get(line)?;
+                if let Some((RowKey::Body { line: preferred_line, byte_start }, _)) = self.caret_affinity
+                    && preferred_line == line
+                    && rows.iter().any(|&(start, end)| start == byte_start && (start..=end).contains(&byte))
+                {
+                    return Some(byte_start);
+                }
+                rows.iter()
+                    .rev()
+                    .find(|&&(start, _)| start <= byte)
+                    .map(|row| row.0)
+            })
+            .unwrap_or(0);
+        RowKey::Body { line, byte_start }
+    }
+
+    fn caret_window_x(&self, key: RowKey) -> Option<Pixels> {
+        let (bounds, geometry) = self.row_geoms.get(&key)?;
+        let byte = match key {
+            RowKey::Body { line, byte_start } => {
+                let source = byte_col(&self.lines[line], self.cursor.1);
+                self.line_view(line)?.source_to_display(source).saturating_sub(byte_start)
+            }
+            RowKey::Title => byte_col(&self.title, self.title_cursor),
+            RowKey::Image { .. } => 0,
+        };
+        if key == RowKey::Title {
+            let (origin, caret) = self.title_layout(bounds, geometry, self.active_line_is_rtl());
+            return caret.map(|x| origin + x);
+        }
+        let origin = Self::row_origin_x(bounds, geometry, self.active_line_is_rtl());
+        let preferred = self.caret_affinity.filter(|(row, _)| *row == key).map(|(_, x)| x - origin);
+        Some(origin + bidi::caret_x_near(geometry, byte, preferred))
+    }
+
+    fn move_to_row(&mut self, key: RowKey, x: Pixels, extend: bool) {
+        let line = match key {
+            RowKey::Body { line, .. } | RowKey::Image { line } => line,
+            RowKey::Title => return,
+        };
+        self.move_to((line, self.x_to_col(key, x, false)), extend);
+        self.caret_affinity = Some((key, x));
+        self.vertical_x = Some(x);
+    }
+
+    fn reveal_caret(&self) {
+        let Some((bounds, _)) = self.row_geoms.get(&self.caret_row()) else {
+            return;
+        };
+        let viewport = self.scroll.bounds();
+        let delta = if bounds.top() < viewport.top() {
+            viewport.top() - bounds.top()
+        } else if bounds.bottom() > viewport.bottom() {
+            viewport.bottom() - bounds.bottom()
+        } else {
+            return;
+        };
+        let mut offset = self.scroll.offset();
+        offset.y = (offset.y + delta).clamp(-self.scroll.max_offset().y, px(0.0));
+        self.scroll.set_offset(offset);
+    }
+
+    fn move_page(&mut self, down: bool, extend: bool) {
+        if self.field == Field::Title {
+            self.move_to_edge(down, false, extend);
+            return;
+        }
+        let current = self.caret_row();
+        let Some((bounds, _)) = self.row_geoms.get(&current) else {
+            self.move_to_edge(down, true, extend);
+            return;
+        };
+        let height = self.scroll.bounds().size.height;
+        let y = bounds.center().y + if down { height } else { -height };
+        let row = self
+            .row_geoms
+            .iter()
+            .filter(|(key, _)| **key != RowKey::Title)
+            .min_by(|(_, (a, _)), (_, (b, _))| {
+                (a.center().y - y)
+                    .abs()
+                    .as_f32()
+                    .total_cmp(&(b.center().y - y).abs().as_f32())
             });
-        let dc = if rtl_here && dl == 0 { -dc } else { dc };
-        let (l, c) = self.cursor;
-        if dl != 0 {
-            let nl = (l as isize + dl).clamp(0, self.lines.len() as isize - 1) as usize;
-            if self.lines.get(nl).is_some_and(|s| markdown::parse_image_block(s).is_some()) {
-                self.cursor = (nl, 0);
-            } else {
-                let len = self.lines[nl].chars().count();
-                self.cursor = (nl, self.desired_col.min(len));
+        match row {
+            Some((key, _)) if *key != current => {
+                let x = self.vertical_x.or_else(|| self.caret_window_x(current));
+                if let Some(x) = x {
+                    self.move_to_row(*key, x, extend);
+                }
             }
-        } else {
-            let len = self.lines[l].chars().count() as isize;
-            let nc = (c as isize + dc).clamp(0, len) as usize;
-            self.cursor = (l, nc);
-            self.desired_col = nc;
+            _ => self.move_to_edge(down, true, extend),
         }
-        cx.notify();
-    }
-
-    fn move_home(&mut self, extend: bool, cx: &mut Context<Self>) {
-        // Home/End are logical: start/end of the line's text. Their visual
-        // side follows automatically from RTL right-alignment (unlike
-        // left/right arrows, which move visually and are mirrored below).
-        // Picture lines stay at col 0 (no editable text).
-        if self.field == Field::Title {
-            self.title_cursor = 0;
-        } else {
-            if !extend {
-                self.anchor = None;
-            } else if self.anchor.is_none() {
-                self.anchor = Some(self.cursor);
-            }
-            self.cursor.1 = 0;
-            self.desired_col = 0;
-        }
-        cx.notify();
-    }
-
-    fn move_end(&mut self, extend: bool, cx: &mut Context<Self>) {
-        if self.field == Field::Title {
-            self.title_cursor = self.title.chars().count();
-        } else {
-            if !extend {
-                self.anchor = None;
-            } else if self.anchor.is_none() {
-                self.anchor = Some(self.cursor);
-            }
-            // Picture lines have no end column to jump to.
-            if self.lines.get(self.cursor.0).is_some_and(|s| markdown::parse_image_block(s).is_some()) {
-                self.cursor.1 = 0;
-                self.desired_col = 0;
-            } else {
-                let len = self.lines[self.cursor.0].chars().count();
-                self.cursor.1 = len;
-                self.desired_col = len;
-            }
-        }
-        cx.notify();
     }
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
-        if self.field == Field::Title {
+        if self.path.is_none() {
             return;
         }
-        let last = self.lines.len() - 1;
         self.anchor = Some((0, 0));
-        self.cursor = (last, self.lines[last].chars().count());
+        self.move_to_edge(true, true, true);
+        // Include the source of a final image block in a document-wide selection.
+        if self.field == Field::Body {
+            self.cursor.1 = self.lines[self.cursor.0].chars().count();
+            self.desired_col = self.cursor.1;
+        }
+        self.reveal_caret();
         cx.notify();
+    }
+
+    fn delete_word(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.has_selection() {
+            let target = self.horizontal_target(forward, true);
+            if target == self.position() {
+                return;
+            }
+            self.extend_selection(true);
+            self.set_position(target);
+        }
+        self.checkpoint(OpKind::Structural);
+        self.delete_selection();
+        self.after_edit(cx);
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -737,9 +1161,6 @@ impl Editor {
     }
 
     fn cut(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.field != Field::Body {
-            return;
-        }
         let text = self.selected_text();
         if text.is_empty() {
             return;
@@ -756,7 +1177,7 @@ impl Editor {
             .and_then(|item| item.text())
             .unwrap_or_default()
             .replace("\r\n", "\n");
-        if text.is_empty() || self.field != Field::Body {
+        if text.is_empty() || self.path.is_none() {
             return;
         }
         self.checkpoint(OpKind::Structural);
@@ -772,6 +1193,14 @@ impl Editor {
         cx.notify();
     }
 
+    pub fn toggle_show_markdown(&mut self, cx: &mut Context<Self>) {
+        self.show_markdown = !self.show_markdown;
+        self.view_cache = None;
+        self.wrap_cache = None;
+        self.content_rev = self.content_rev.wrapping_add(1);
+        cx.notify();
+    }
+
     /// Toggle a line prefix (`# `, `## `, `- `, `> `) on every line touched
     /// by the selection (or the caret line). Used by the floating toolbar.
     pub fn toggle_prefix(&mut self, prefix: &str, cx: &mut Context<Self>) {
@@ -780,12 +1209,33 @@ impl Editor {
         }
         self.checkpoint(OpKind::Structural);
         let (s, e) = self.norm_range().unwrap_or((self.cursor, self.cursor));
-        let all_have = (s.0..=e.0).all(|l| self.lines[l].starts_with(prefix));
-        for l in s.0..=e.0 {
-            if all_have {
-                self.lines[l] = self.lines[l][prefix.len()..].to_string();
-            } else if !self.lines[l].starts_with(prefix) {
-                self.lines[l] = format!("{prefix}{}", self.lines[l]);
+        let lines = &mut self.lines[s.0..=e.0];
+        if matches!(prefix, "# " | "## ") {
+            let heading = Block::Heading((prefix.len() - 1) as u8);
+            let remove = lines
+                .iter()
+                .all(|line| markdown::block_content(line).0 == heading);
+            for line in lines {
+                let (block, content) = markdown::block_content(line);
+                let text = if matches!(block, Block::Heading(_)) {
+                    &line[content]
+                } else {
+                    line.as_str()
+                };
+                *line = if remove {
+                    text.to_string()
+                } else {
+                    format!("{prefix}{text}")
+                };
+            }
+        } else {
+            let remove = lines.iter().all(|line| line.starts_with(prefix));
+            for line in lines {
+                if remove {
+                    line.drain(..prefix.len());
+                } else if !line.starts_with(prefix) {
+                    line.insert_str(0, prefix);
+                }
             }
         }
         self.anchor = None;
@@ -818,7 +1268,9 @@ impl Editor {
         }
         self.checkpoint(OpKind::Structural);
         self.delete_selection();
-        self.insert_at_cursor("---\n", cx);
+        let (line, col) = self.cursor;
+        let needs_blank = col > 0 || line > 0 && !self.lines[line - 1].trim().is_empty();
+        self.insert_at_cursor(if needs_blank { "\n---\n" } else { "---\n" }, cx);
         self.after_edit(cx);
     }
 
@@ -958,6 +1410,10 @@ impl Editor {
         self.redo(cx);
     }
 
+    fn do_toggle_markdown(&mut self, _: &ToggleMarkdown, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_show_markdown(cx);
+    }
+
     /// Shared asset pipeline (ADR-002): copy `src` next to the post for
     /// Page Bundles (`index.md`) or into `static/images/` otherwise.
     /// Returns `(alt-stem, markdown-relative-path)` on success.
@@ -1061,7 +1517,11 @@ impl Editor {
             return;
         }
         self.dirty = true;
+        self.caret_affinity = None;
+        self.vertical_x = None;
         self.content_rev = self.content_rev.wrapping_add(1);
+        self.view_cache = None;
+        self.wrap_cache = None;
         self.save_seq = self.save_seq.wrapping_add(1);
         let seq = self.save_seq;
         cx.spawn(async move |this, cx| {
@@ -1084,7 +1544,7 @@ impl Editor {
     /// failure (caller surfaces it; never touches `Root` here — nested
     /// `root.update` inside an outer `root.update`, e.g. via Publish,
     /// panics in GPUI's entity map).
-    fn save_now(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    pub(crate) fn save_now(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
@@ -1116,38 +1576,23 @@ impl Editor {
 
     // ---------- render helpers (mouse hit-testing) ----------
 
-    /// Wrap width for manual row splitting: the centered column is
-    /// `min(720, viewport - sidebar - drawer - padding)`.
-    fn wrap_width(&self, window: &Window, cx: &App) -> Pixels {
-        let (sidebar_w, drawer_w) = self
+    /// Keep shaping and layout on the same canvas width.
+    fn canvas_dimensions(&self, cx: &App) -> (Pixels, Pixels, Pixels, Pixels) {
+        let (sidebar, drawer) = self
             .root
-            .clone()
-            .map(|r| {
-                r.read_with(cx, |root, _| {
-                    (
-                        if root.sidebar_visible() {
-                            pt::SIDEBAR_W
-                        } else {
-                            0.0
-                        },
-                        if root.drawer_open() {
-                            pt::DRAWER_W
-                        } else {
-                            0.0
-                        },
-                    )
-                })
-            })
-            .unwrap_or((pt::SIDEBAR_W, 0.0));
-        let chrome = px(sidebar_w + drawer_w + 2.0 * pt::XL);
-        (window.viewport_size().width - chrome)
-            .min(px(pt::CANVAS_W))
-            .max(px(200.0))
-    }
-
-    fn body_font_size(&self, window: &Window) -> Pixels {
-        let _ = window;
-        px(r#type::BODY_SIZE)
+            .as_ref()
+            .map(|root| root.read_with(cx, |root, _| (root.sidebar_visible(), root.drawer_open())))
+            .unwrap_or_default();
+        let sidebar_width = if sidebar { pt::SIDEBAR_W } else { 0.0 };
+        let drawer_width = if drawer { pt::DRAWER_W } else { 0.0 };
+        let (width, left, right) = if sidebar {
+            (pt::CANVAS_W, pt::XL, pt::XL)
+        } else if drawer {
+            (pt::CANVAS_W, pt::LG, 0.0)
+        } else {
+            (pt::CANVAS_W_WIDE, pt::LG, pt::LG)
+        };
+        (px(width), px(left), px(right), px(sidebar_width + drawer_width))
     }
 
     /// True when the source line is exactly one image `![alt](src)`.
@@ -1201,6 +1646,7 @@ impl Editor {
         d1: usize,
         base_font: gpui::Font,
         base_color: gpui::Hsla,
+        colors: Palette,
     ) -> Vec<TextRun> {
         let d0 = d0.min(view.display.len());
         let d1 = d1.min(view.display.len()).max(d0);
@@ -1239,24 +1685,21 @@ impl Editor {
                 });
             }
             let mut font = base_font.clone();
-            if style.bold {
-                font = font.bold();
-            }
-            if style.italic {
-                font = font.italic();
+            if style.code {
+                font = mono_font(font);
             }
             let (color, underline, background_color, strikethrough) = if style.code {
                 (
                     base_color,
                     None,
-                    Some(color::container_high().into()),
+                    Some(colors.container_high.into()),
                     None,
                 )
             } else if style.link {
                 (
-                    color::primary().into(),
+                    colors.primary.into(),
                     Some(gpui::UnderlineStyle {
-                        color: Some(color::primary().into()),
+                        color: Some(colors.primary.into()),
                         thickness: px(1.0),
                         wavy: false,
                     }),
@@ -1298,60 +1741,53 @@ impl Editor {
         runs.into_iter().filter(|r| r.len > 0).collect::<Vec<_>>()
     }
 
-    /// Split one logical line into visual-row byte ranges at `wrap` width.
-    /// Pure geometry over a shaped line: break at the last space, or
-    /// mid-word when a single word overflows.
-    /// Split one logical line into visual-row byte ranges at `wrap` width.
-    /// Width is measured as the painted extent (`max(x) - min(x)`), which
-    /// works for both LTR runs (x grows) and RTL runs (x shrinks).
-    fn split_rows(shaped: &ShapedLine, text: &str, wrap: Pixels) -> Vec<(usize, usize)> {
-        if text.is_empty() {
-            return vec![(0, 0)];
+    /// Wrap in logical byte order using advances measured in visual order.
+    /// Break at Unicode line-break opportunities, or at grapheme boundaries
+    /// for a word that is wider than the canvas.
+    pub(super) fn split_rows(
+        shaped: &ShapedLine,
+        wrap: Pixels,
+        measure: impl Fn(usize, usize) -> Pixels,
+    ) -> Vec<(usize, usize)> {
+        let text = &shaped.text;
+        if shaped.width() <= wrap || text.is_empty() {
+            return vec![(0, text.len())];
         }
+        let mut pieces = bidi::shaped_visual_pieces(shaped).vrow.pieces;
+        pieces.sort_unstable_by_key(|piece| piece.byte_range.start);
+        let breaks: Vec<_> = unicode_linebreak::linebreaks(text).map(|(byte, _)| byte).collect();
         let mut rows = Vec::new();
-        let mut start = 0usize;
-        let bytes = text.len();
-        while start < bytes {
-            let mut end = bytes;
-            let mut last_space: Option<usize> = None;
-            let mut x_min = Pixels::from(f32::INFINITY);
-            let mut x_max = Pixels::from(f32::NEG_INFINITY);
-            for (i, ch) in text[start..].char_indices() {
-                let abs = start + i;
-                if ch == ' ' {
-                    last_space = Some(abs);
-                }
-                for edge in [abs, abs + ch.len_utf8()] {
-                    let x = shaped.x_for_index(edge.min(bytes));
-                    x_min = x_min.min(x);
-                    x_max = x_max.max(x);
-                }
-                if x_max - x_min > wrap {
-                    end = match last_space {
-                        Some(sp) if sp > start => sp + 1, // keep the space at row end
-                        _ => {
-                            // No space to break at: cut before this char,
-                            // or after it when the row is still empty.
-                            if abs == start {
-                                abs + ch.len_utf8()
-                            } else {
-                                abs
-                            }
-                        }
-                    };
+        let mut first = 0;
+        while first < pieces.len() {
+            let start = pieces[first].byte_range.start;
+            let mut width = px(0.0);
+            let mut last = first;
+            let mut allowed = None;
+            while last < pieces.len() {
+                let piece = &pieces[last];
+                width += piece.width;
+                if width > wrap && last > first {
                     break;
                 }
+                last += 1;
+                if breaks.binary_search(&piece.byte_range.end).is_ok() {
+                    allowed = Some(last);
+                }
             }
-            // Safety: never emit an empty row, never stall.
-            if end <= start {
-                end = text[start..]
-                    .char_indices()
-                    .nth(1)
-                    .map(|(i, _)| start + i)
-                    .unwrap_or(bytes);
+            if last < pieces.len() {
+                last = allowed.unwrap_or(last);
             }
-            rows.push((start, end));
-            start = end;
+
+            // Reshaping a slice can change kerning or Arabic letter forms
+            // near the break. Check the actual row before accepting it.
+            while last > first + 1 && measure(start, pieces[last - 1].byte_range.end) > wrap {
+                last = (first + 1..last)
+                    .rev()
+                    .find(|&i| breaks.binary_search(&pieces[i - 1].byte_range.end).is_ok())
+                    .unwrap_or(last - 1);
+            }
+            rows.push((start, pieces[last - 1].byte_range.end));
+            first = last;
         }
         rows
     }
@@ -1365,6 +1801,7 @@ impl Editor {
         height: Pixels,
         font_size: Pixels,
         grow: bool,
+        mono: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = match key {
@@ -1372,8 +1809,11 @@ impl Editor {
             RowKey::Body { line, byte_start } => format!("row-{line}-{byte_start}"),
             RowKey::Image { line } => format!("img-{line}"),
         };
+        let debug = id.clone();
         div()
             .id(id)
+            .debug_selector(move || debug.clone().into())
+            .when(key == RowKey::Title, |title| title.overflow_hidden())
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1403,14 +1843,64 @@ impl Editor {
                 height,
                 font_size,
                 grow,
+                mono,
             })
+    }
+
+    /// Fenced code block body: one tight mono box, no fence markers. Only
+    /// the lines classified `Code` paint; the fence lines are handled by the
+    /// caller (hidden unless the caret is on them).
+    fn render_code_block(
+        &self,
+        start: usize,
+        kinds: &[markdown::LineKind],
+        cx: &mut Context<Self>,
+        colors: Palette,
+    ) -> Div {
+        let mut end = start;
+        while end < kinds.len() && kinds[end] == markdown::LineKind::Code {
+            end += 1;
+        }
+        let mut block = div()
+            .w_full()
+            .rounded(px(radius::SM))
+            .bg(colors.container)
+            .px(px(pt::MD))
+            .py(px(pt::SM))
+            .flex()
+            .flex_col();
+        for idx in start..end {
+            let display = self
+                .line_view(idx)
+                .map(|v| v.display.clone())
+                .unwrap_or_else(|| self.lines[idx].clone());
+            let rows = self
+                .wrap_cache
+                .as_ref()
+                .and_then(|c| c.2.get(idx))
+                .cloned()
+                .unwrap_or_else(|| vec![(0, display.len())]);
+            for (byte_start, byte_end) in rows {
+                let slice: SharedString = display[byte_start..byte_end].to_string().into();
+                block = block.child(self.render_row(
+                    RowKey::Body { line: idx, byte_start },
+                    slice,
+                    px(CODE_LINE_H),
+                    px(CODE_FONT_SIZE),
+                    false,
+                    true,
+                    cx,
+                ));
+            }
+        }
+        block
     }
 
     /// Picture-only line: show the image itself, never its Markdown.
     /// Click parks the caret on the line (typing opens a paragraph below,
     /// Backspace deletes the picture). Missing/remote files render a muted
     /// placeholder with the alt text so nothing silently vanishes.
-    fn render_image_block(&self, line: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_image_block(&self, line: usize, cx: &mut Context<Self>, colors: Palette) -> Stateful<Div> {
         let key = RowKey::Image { line };
         let (alt, src) = self.image_block(line).unwrap_or_default();
         let selected = self.cursor.0 == line && self.field == Field::Body;
@@ -1420,11 +1910,11 @@ impl Editor {
             .rounded(px(8.0))
             .border_1()
             .border_color(if selected {
-                color::primary()
+                colors.primary
             } else {
-                color::outline_variant()
+                colors.outline_variant
             })
-            .bg(color::container())
+            .bg(colors.container)
             .p(px(pt::SM))
             .flex()
             .flex_col()
@@ -1488,7 +1978,7 @@ impl Editor {
                     .items_center()
                     .justify_center()
                     .text_size(px(r#type::LABEL_SIZE))
-                    .text_color(color::on_variant())
+                    .text_color(colors.on_variant)
                     .child(hint),
             );
         }
@@ -1496,7 +1986,7 @@ impl Editor {
             frame = frame.child(
                 div()
                     .text_size(px(r#type::LABEL_SM))
-                    .text_color(color::on_variant())
+                    .text_color(colors.on_variant)
                     .child(alt),
             );
         }
@@ -1512,49 +2002,111 @@ impl Editor {
 
     // ---------- mouse selection ----------
 
-    /// Window-x → source char column inside the logical line behind `key`.
-    /// Paint shows display text (markers stripped), so the hit-test maps
-    /// visual x → row-display byte → line-display byte → source byte.
-    /// Mirrors the paint-time right alignment for RTL rows.
-    fn x_to_col(&self, key: RowKey, x_win: Pixels) -> usize {
-        match key {
-            RowKey::Title => {
-                let line_text = self.title.clone();
-                let byte = self
-                    .row_geoms
-                    .get(&key)
-                    .map(|(bounds, vrow)| {
-                        let rtl = is_rtl_line(&line_text);
-                        let over = bounds.size.width - vrow.width;
-                        let dx = if rtl && over > px(0.0) { over } else { px(0.0) };
-                        let local = (x_win - bounds.left() - dx).max(px(0.0));
-                        bidi::byte_for_x(vrow, local, false).min(line_text.len())
-                    })
-                    .unwrap_or_else(|| line_text.len());
-                return line_text[..byte].chars().count();
+    fn row_origin_x(bounds: &Bounds<Pixels>, row: &bidi::VisualRow, rtl: bool) -> Pixels {
+        bounds.left()
+            + if rtl {
+                (bounds.size.width - row.width).max(px(0.0))
+            } else {
+                px(0.0)
             }
+    }
+
+    fn title_layout(
+        &self,
+        bounds: &Bounds<Pixels>,
+        row: &bidi::VisualRow,
+        rtl: bool,
+    ) -> (Pixels, Option<Pixels>) {
+        let mut x = if rtl { bounds.right() - row.width } else { bounds.left() };
+        let caret = (self.field == Field::Title).then(|| {
+            let preferred = self.caret_affinity
+                .filter(|(key, _)| *key == RowKey::Title)
+                .map(|(_, preferred)| preferred - x);
+            bidi::caret_x_near(row, byte_col(&self.title, self.title_cursor), preferred)
+        });
+        if let Some(caret) = caret {
+            let right = (bounds.right() - px(2.0)).max(bounds.left());
+            x = x.clamp(bounds.left() - caret, right - caret);
+        }
+        (x, caret)
+    }
+
+    fn row_x_for_key(
+        &self,
+        key: RowKey,
+        bounds: &Bounds<Pixels>,
+        row: &bidi::VisualRow,
+        rtl: bool,
+    ) -> Pixels {
+        if key == RowKey::Title {
+            self.title_layout(bounds, row, rtl).0
+        } else {
+            Self::row_origin_x(bounds, row, rtl)
+        }
+    }
+
+    /// Map a click through the painted row. Word selection uses the glyph
+    /// under the mouse, while caret placement uses the nearest text edge.
+    fn x_to_col(&self, key: RowKey, x: Pixels, inside: bool) -> usize {
+        let (source, view, start) = match key {
+            RowKey::Title => (self.title.as_str(), None, 0),
             RowKey::Image { .. } => return 0,
-            RowKey::Body { line, byte_start: disp_start } => {
-                let src_line = self.lines.get(line).cloned().unwrap_or_default();
-                let Some(view) = self.line_view(line) else {
-                    return src_line.chars().count();
-                };
-                let disp_text = view.display.clone();
-                let rtl = is_rtl_line(&disp_text);
-                let disp_byte = self
-                    .row_geoms
-                    .get(&key)
-                    .map(|(bounds, vrow)| {
-                        let over = bounds.size.width - vrow.width;
-                        let dx = if rtl && over > px(0.0) { over } else { px(0.0) };
-                        let local = (x_win - bounds.left() - dx).max(px(0.0));
-                        (bidi::byte_for_x(vrow, local, false) + disp_start)
-                            .min(disp_text.len())
-                    })
-                    .unwrap_or_else(|| disp_text.len());
-                let src_byte = view.display_to_source(disp_byte).min(src_line.len());
-                return src_line[..src_byte].chars().count();
+            RowKey::Body { line, byte_start } => {
+                (self.lines[line].as_str(), self.line_view(line), byte_start)
             }
+        };
+        let display = view.map_or(source, |v| v.display.as_str());
+        let display_byte = self
+            .row_geoms
+            .get(&key)
+            .map_or(display.len(), |(bounds, row)| {
+                let local = x - self.row_x_for_key(key, bounds, row, is_rtl_line(display));
+                let byte = if inside {
+                    row.pieces
+                        .iter()
+                        .find(|p| local >= p.x && local < p.x + p.width)
+                        .map(|p| p.byte_range.start)
+                        .unwrap_or_else(|| bidi::byte_for_x(row, local, false))
+                } else {
+                    bidi::byte_for_x(row, local, false)
+                };
+                (start + byte).min(display.len())
+            });
+        let byte = view.map_or(display_byte, |v| {
+            if inside && display_byte < display.len() {
+                let end = display_byte + display[display_byte..].chars().next().unwrap().len_utf8();
+                v.source_range(display_byte..end).start
+            } else {
+                v.display_to_source(display_byte)
+            }
+        });
+        source[..byte].chars().count()
+    }
+
+    fn select_word(&mut self, pos: Pos) {
+        let source = if self.field == Field::Title {
+            &self.title
+        } else {
+            &self.lines[pos.0]
+        };
+        let view = (self.field == Field::Body)
+            .then(|| self.line_view(pos.0))
+            .flatten();
+        let text = view.map_or(source.as_str(), |v| &v.display);
+        let source_byte = byte_col(source, pos.1);
+        let byte = view.map_or(source_byte, |v| v.source_to_display(source_byte));
+        if let Some((start, segment)) = text
+            .split_word_bound_indices()
+            .find(|(i, segment)| *i <= byte && byte < i + segment.len())
+        {
+            let range = start..start + segment.len();
+            let range = if let Some(view) = view {
+                view.source_range(range)
+            } else {
+                range
+            };
+            self.anchor = Some((pos.0, source[..range.start].chars().count()));
+            self.set_position((pos.0, source[..range.end].chars().count()));
         }
     }
 
@@ -1569,47 +2121,39 @@ impl Editor {
             return;
         }
         window.focus(&self.focus, cx);
-        match key {
-            RowKey::Title => {
-                self.field = Field::Title;
-                self.anchor = None;
-                self.title_cursor = self.x_to_col(key, ev.position.x).min(self.title.chars().count());
-            }
-            RowKey::Body { line, .. } => {
-                self.field = Field::Body;
-                let col = self.x_to_col(key, ev.position.x);
-                let pos = (line.min(self.lines.len().saturating_sub(1)), col);
-                if ev.modifiers.shift {
-                    if self.anchor.is_none() {
-                        self.anchor = Some(self.cursor);
-                    }
-                } else {
-                    self.anchor = Some(pos);
-                    self.dragging = true;
+        let field = if key == RowKey::Title {
+            Field::Title
+        } else {
+            Field::Body
+        };
+        if field != self.field {
+            self.field = field;
+            self.anchor = None;
+        }
+        let line = match key {
+            RowKey::Title => 0,
+            RowKey::Body { line, .. } | RowKey::Image { line } => line,
+        };
+        let word_click = ev.click_count == 2 && !ev.modifiers.shift;
+        let pos = (line, self.x_to_col(key, ev.position.x, word_click));
+        self.dragging = false;
+        if ev.modifiers.shift {
+            self.move_to(pos, true);
+        } else {
+            self.move_to(pos, false);
+            match ev.click_count {
+                2 if !matches!(key, RowKey::Image { .. }) => self.select_word(pos),
+                3.. if !matches!(key, RowKey::Image { .. }) => {
+                    self.anchor = Some((line, 0));
+                    self.set_position((line, self.line_end(line)));
                 }
-                self.cursor = pos;
-                self.desired_col = col;
-            }
-            RowKey::Image { line } => {
-                // Clicking the picture parks the caret at that line (col 0).
-                // Typing there opens a new paragraph below (image preserved);
-                // Backspace deletes the image line.
-                self.field = Field::Body;
-                let pos = (line.min(self.lines.len().saturating_sub(1)), 0);
-                if ev.modifiers.shift {
-                    if self.anchor.is_none() {
-                        self.anchor = Some(self.cursor);
-                    }
-                    self.cursor = pos;
-                    self.desired_col = 0;
-                } else {
+                _ => {
                     self.anchor = Some(pos);
                     self.dragging = true;
-                    self.cursor = pos;
-                    self.desired_col = 0;
                 }
             }
         }
+        self.caret_affinity = Some((key, ev.position.x));
         cx.notify();
     }
 
@@ -1623,15 +2167,15 @@ impl Editor {
         if !self.dragging || self.path.is_none() {
             return;
         }
-        let line = match key {
-            RowKey::Body { line, .. } | RowKey::Image { line } => line,
-            RowKey::Title => return,
+        let line = match (self.field, key) {
+            (Field::Title, RowKey::Title) => 0,
+            (Field::Body, RowKey::Body { line, .. } | RowKey::Image { line }) => line,
+            _ => return,
         };
-        let col = self.x_to_col(key, ev.position.x);
-        let pos = (line.min(self.lines.len().saturating_sub(1)), col);
-        if pos != self.cursor {
-            self.cursor = pos;
-            self.desired_col = col;
+        let pos = (line, self.x_to_col(key, ev.position.x, false));
+        if pos != self.position() || self.caret_affinity != Some((key, ev.position.x)) {
+            self.set_position(pos);
+            self.caret_affinity = Some((key, ev.position.x));
             cx.notify();
         }
     }
@@ -1645,8 +2189,7 @@ impl Editor {
     ) {
         if self.dragging {
             self.dragging = false;
-            // Click without a drag leaves anchor == cursor → no selection.
-            if self.anchor == Some(self.cursor) {
+            if self.anchor == Some(self.position()) {
                 self.anchor = None;
             }
             cx.notify();
@@ -1677,13 +2220,7 @@ impl Editor {
         }
     }
 
-    /// caret byte offset inside `text` for the current field/cursor.
-    fn ime_caret_byte(text: &str, field: Field, title_cursor: usize, cursor: Pos) -> usize {
-        match field {
-            Field::Title => byte_col(text, title_cursor),
-            Field::Body => byte_col(text, cursor.1),
-        }
-    }
+
 }
 
 impl EntityInputHandler for Editor {
@@ -1711,14 +2248,14 @@ impl EntityInputHandler for Editor {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         let (line, text) = self.ime_target();
-        let (start_b, end_b, reversed) = match (self.field, self.norm_range()) {
-            (Field::Body, Some((s, e))) if Some(s.0) == line && Some(e.0) == line => {
-                let sb = byte_col(&text, s.1.min(text.chars().count()));
-                let eb = byte_col(&text, e.1.min(text.chars().count()));
-                (sb, eb, self.anchor.is_some_and(|a| a > self.cursor))
-            }
+        let (start_b, end_b, reversed) = match self.norm_range() {
+            Some((s, e)) if line.is_none() || (Some(s.0) == line && Some(e.0) == line) => (
+                byte_col(&text, s.1),
+                byte_col(&text, e.1),
+                self.anchor.is_some_and(|a| a > self.position()),
+            ),
             _ => {
-                let c = Self::ime_caret_byte(&text, self.field, self.title_cursor, self.cursor);
+                let c = byte_col(&text, self.position().1);
                 (c, c, false)
             }
         };
@@ -1740,26 +2277,9 @@ impl EntityInputHandler for Editor {
         let e = range_utf16.end.min(len);
         let (sb, eb) = (utf16_to_byte(&text, s), utf16_to_byte(&text, e));
         let (sc, ec) = (text[..sb].chars().count(), text[..eb].chars().count());
-        match (self.field, line) {
-            (Field::Title, None) => {
-                self.title_cursor = ec;
-                if s == e {
-                    // Collapsed: plain caret, no selection.
-                }
-            }
-            (Field::Body, Some(l)) => {
-                if s == e {
-                    self.anchor = None;
-                    self.cursor = (l, ec);
-                    self.desired_col = ec;
-                } else {
-                    self.anchor = Some((l, sc));
-                    self.cursor = (l, ec);
-                    self.desired_col = ec;
-                }
-            }
-            _ => {}
-        }
+        let line = line.unwrap_or(0);
+        self.anchor = (sc != ec).then_some((line, sc));
+        self.set_position((line, ec));
         cx.notify();
     }
 
@@ -1801,50 +2321,21 @@ impl EntityInputHandler for Editor {
         if self.path.is_none() {
             return;
         }
-        // Resolve the target range: explicit → marked → selection/caret.
         let (line, text) = self.ime_target();
-        let len_u16 = utf16_len(&text);
-        let (sb, eb) = match range_utf16 {
-            Some(r) => {
-                let (s, e) = (r.start.min(len_u16), r.end.min(len_u16));
-                (utf16_to_byte(&text, s), utf16_to_byte(&text, e))
-            }
-            None => match self.marked.clone().filter(|(l, _)| *l == line) {
-                Some((_, r)) => (r.start, r.end),
-                None => match (self.field, self.norm_range()) {
-                    (Field::Body, Some((s, e))) if Some(s.0) == line => {
-                        let sb = byte_col(&text, s.1);
-                        let eb = byte_col(&text, e.1);
-                        (sb.min(eb), sb.max(eb))
-                    }
-                    _ => {
-                        let c = Self::ime_caret_byte(&text, self.field, self.title_cursor, self.cursor);
-                        (c, c)
-                    }
-                },
-            },
-        };
-        self.checkpoint(OpKind::Type);
-        match (self.field, line) {
-            (Field::Title, None) => {
-                self.title = format!("{}{}{}", &text[..sb], new_text, &text[eb..]);
-                self.title_cursor = text[..sb].chars().count() + new_text.chars().count();
-            }
-            (Field::Body, Some(l)) => {
-                // IME text is single-line: newlines split like typed text.
-                self.anchor = None;
-                self.cursor = (l, text[..sb].chars().count());
-                self.desired_col = self.cursor.1;
-                let owned = text;
-                self.lines[l] = format!("{}{}{}", &owned[..sb], "", &owned[eb..]);
-                drop(owned);
-                self.insert_at_cursor(new_text, cx);
-                self.cursor.0 = self.cursor.0.min(self.lines.len().saturating_sub(1));
-            }
-            _ => return,
+        let range = range_utf16
+            .map(|range| utf16_to_byte(&text, range.start)..utf16_to_byte(&text, range.end))
+            .or_else(|| {
+                self.marked
+                    .clone()
+                    .filter(|(l, _)| *l == line)
+                    .map(|(_, range)| range)
+            });
+        if let Some(range) = range {
+            self.anchor = Some((line.unwrap_or(0), text[..range.start].chars().count()));
+            self.set_position((line.unwrap_or(0), text[..range.end].chars().count()));
         }
-        self.marked = None;
-        self.after_edit(cx);
+        self.insert_text(new_text, cx);
+        self.reveal_caret();
     }
 
     fn replace_and_mark_text_in_range(
@@ -1858,6 +2349,11 @@ impl EntityInputHandler for Editor {
         if self.path.is_none() {
             return;
         }
+        let marked = self.marked.clone();
+        self.checkpoint(OpKind::Type);
+        if range_utf16.is_none() && marked.is_none() {
+            self.delete_selection();
+        }
         let (line, text) = self.ime_target();
         let len_u16 = utf16_len(&text);
         let (sb, eb) = match range_utf16 {
@@ -1865,15 +2361,15 @@ impl EntityInputHandler for Editor {
                 let (s, e) = (r.start.min(len_u16), r.end.min(len_u16));
                 (utf16_to_byte(&text, s), utf16_to_byte(&text, e))
             }
-            None => match self.marked.clone().filter(|(l, _)| *l == line) {
+            None => match marked.filter(|(l, _)| *l == line) {
                 Some((_, r)) => (r.start, r.end),
                 None => {
-                    let c = Self::ime_caret_byte(&text, self.field, self.title_cursor, self.cursor);
+                    let c = byte_col(&text, self.position().1);
                     (c, c)
                 }
             },
         };
-        self.checkpoint(OpKind::Type);
+        self.anchor = None;
         let inserted_u16 = new_text.encode_utf16().count();
         match (self.field, line) {
             (Field::Title, None) => {
@@ -1946,6 +2442,9 @@ impl EntityInputHandler for Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::for_window(window);
+        let (canvas_width, left, right, panels_width) = self.canvas_dimensions(cx);
+        self.row_geoms.clear();
         if self.focus_needed {
             window.focus(&self.focus, cx);
             self.focus_needed = false;
@@ -1956,15 +2455,16 @@ impl Render for Editor {
                 .id("editor-empty")
                 .flex_1()
                 .h_full()
-                .bg(color::surface())
+                .bg(colors.surface)
                 .flex()
                 .justify_center()
-                .px(px(pt::XL))
+                .pl(left)
+                .pr(right)
                 .py(px(pt::SECTION))
                 .child(
                     div()
                         .text_size(px(r#type::BODY_SIZE))
-                        .text_color(color::on_variant())
+                        .text_color(colors.on_variant)
                         .child("Select a post from the sidebar — or press + New Post."),
                 );
         }
@@ -1975,14 +2475,40 @@ impl Render for Editor {
         // canvas paints what the reader will see; image-only lines get no
         // text rows (they render as picture blocks below).
         let rev = self.content_rev;
-        let wrap = self.wrap_width(window, cx);
-        let body_font = self.body_font_size(window);
+        let viewport = window.viewport_size().width;
+        let wrap = (viewport - panels_width - left - right).clamp(px(1.0), canvas_width);
+        let body_font = px(r#type::BODY_SIZE);
+        let (title_size, title_height) = if viewport < px(640.0) {
+            (r#type::DISPLAY_SIZE_MOBILE, r#type::DISPLAY_LINE_MOBILE)
+        } else {
+            (r#type::DISPLAY_SIZE, r#type::DISPLAY_LINE)
+        };
+        // Fence/code classification drives both marker hiding and the mono
+        // shaping below; recomputed with the caches (same rev).
+        let kinds = markdown::line_kinds(&self.lines);
         let stale_views = match &self.view_cache {
             Some((r, _)) => *r != rev,
             None => true,
         };
         if stale_views {
-            let views: Vec<LineView> = self.lines.iter().map(|l| markdown::line_view(l)).collect();
+            let views: Vec<LineView> = self
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    // Inside fences Markdown is literal (`*` is not italic,
+                    // `<…>` is not HTML): paint the raw text. Fence lines
+                    // themselves never get inline styling either.
+                    if kinds.get(idx).is_some_and(|k| *k != markdown::LineKind::Text) {
+                        LineView::plain(l)
+                    } else {
+                        let continues = kinds.get(idx + 1) == Some(&markdown::LineKind::Text)
+                            && markdown::block_content(&self.lines[idx + 1]).0 == Block::Text
+                            && self.image_block(idx + 1).is_none();
+                        markdown::document_line_view(l, self.show_markdown, continues)
+                    }
+                })
+                .collect();
             self.view_cache = Some((rev, views));
         }
         let stale_wrap = match &self.wrap_cache {
@@ -1991,54 +2517,49 @@ impl Render for Editor {
         };
         if stale_wrap {
             let style = window.text_style();
-            let views = self.view_cache.as_ref().map(|(_, v)| v).cloned().unwrap_or_default();
+            let (_, views) = self.view_cache.as_ref().expect("display views built above");
             let mut all = Vec::with_capacity(self.lines.len());
             for (idx, line) in self.lines.iter().enumerate() {
-                if markdown::parse_image_block(line).is_some() {
+                if kinds[idx] == markdown::LineKind::Text
+                    && markdown::parse_image_block(line).is_some()
+                {
                     all.push(Vec::new());
                     continue;
                 }
-                let view = views.get(idx).map(|v| v as &LineView);
-                let display = view.map(|v| v.display.as_str()).unwrap_or(line.as_str());
-                let runs = match view {
-                    Some(v) => Self::display_runs(v, 0, v.display.len(), style.font(), style.color),
-                    None => vec![TextRun {
-                        len: display.len(),
-                        font: style.font(),
-                        color: style.color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                };
-                let runs = if runs.is_empty() {
-                    vec![TextRun {
-                        len: display.len(),
-                        font: style.font(),
-                        color: style.color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }]
+                let code = kinds[idx] == markdown::LineKind::Code;
+                let view = &views[idx];
+                let block = view.block;
+                let (font, size, inset) = if code {
+                    (mono_font(style.font()), px(CODE_FONT_SIZE), px(2.0 * pt::MD))
                 } else {
-                    runs
+                    (
+                        prose_font(style.font(), block),
+                        block_metrics(block).0,
+                        block_inset(block, self.show_markdown),
+                    )
                 };
+                let display = view.display.as_str();
+                let runs = Self::display_runs(view, 0, display.len(), font.clone(), style.color, colors);
                 let shaped = window.text_system().shape_line(
                     SharedString::from(display.to_string()),
-                    body_font,
+                    size,
                     &runs,
                     None,
                 );
-                // RTL lines: the visual x positions of a real shaper run
-                // right-to-left, so byte-scan row splitting would slice
-                // mid-word and corrupt the text (seen live). The whole RTL
-                // line renders as one row; the shaped line itself carries
-                // visual positions, so per-glyph order stays correct.
-                if display.chars().any(bidi::is_rtl_char) {
-                    all.push(vec![(0, display.len())]);
-                } else {
-                    all.push(Self::split_rows(&shaped, display, wrap));
-                }
+                let available = (wrap - inset).max(px(1.0));
+                let rtl = is_rtl_line(display);
+                all.push(Self::split_rows(&shaped, available, |start, end| {
+                    let runs = Self::display_runs(
+                        view, start, end, font.clone(), style.color, colors,
+                    );
+                    bidi::layout_in_paragraph(
+                        window.text_system(),
+                        SharedString::from(display[start..end].to_string()),
+                        size,
+                        &runs,
+                        rtl,
+                    ).width
+                }));
             }
             self.wrap_cache = Some((rev, wrap, all));
         }
@@ -2056,7 +2577,7 @@ impl Render for Editor {
             .flex()
             .flex_col()
             .gap(px(pt::LG))
-            .w(px(pt::CANVAS_W))
+            .w(canvas_width)
             .max_w_full()
             .child(self.render_row(
                 RowKey::Title,
@@ -2065,25 +2586,61 @@ impl Render for Editor {
                 } else {
                     self.title.as_str()
                 }),
-                px(52.0),
-                px(r#type::DISPLAY_SIZE),
+                px(title_height),
+                px(title_size),
+                false,
                 false,
                 cx,
             ));
         for idx in 0..line_count {
+            let kind = kinds
+                .get(idx)
+                .copied()
+                .unwrap_or(markdown::LineKind::Text);
+            // Fenced code: the block body paints as one tight mono box;
+            // fence lines themselves are hidden unless the caret is on them
+            // (then the raw ```` ``` ```` is shown so it stays editable).
+            if kind == markdown::LineKind::Code {
+                if idx == 0 || kinds.get(idx - 1) != Some(&markdown::LineKind::Code) {
+                    col = col.child(self.render_code_block(idx, &kinds, cx, colors));
+                }
+                continue;
+            }
+            if matches!(
+                kind,
+                markdown::LineKind::FenceOpen | markdown::LineKind::FenceClose
+            ) {
+                let editing = self.field == Field::Body && self.cursor.0 == idx;
+                if !self.show_markdown && !editing {
+                    continue;
+                }
+            }
             // Picture-only lines render as the picture itself, never as
             // `![alt](src)` source text.
             if self.image_block(idx).is_some() {
+                let mut cell = div().relative().child(self.render_image_block(idx, cx, colors));
                 if toolbar_target == Some((idx, None)) {
-                    col = col.child(floating_toolbar::render_toolbar(&this, cx));
+                    cell = cell.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(-TOOLBAR_OFFSET))
+                            .child(floating_toolbar::render_toolbar(&this, cx, colors)),
+                    );
                 }
-                col = col.child(self.render_image_block(idx, cx));
+                col = col.child(cell);
                 continue;
             }
-            let display = self
-                .line_view(idx)
+            let view = self.line_view(idx);
+            let continues_paragraph = idx > 0
+                && self.line_view(idx - 1).is_some_and(|view| view.hard_break > 0);
+            let block = view.map_or(Block::Text, |v| v.block);
+            let display = view
                 .map(|v| v.display.clone())
                 .unwrap_or_else(|| self.lines[idx].clone());
+            let (font_size, height) = block_metrics(block);
+            let rtl = is_rtl_line(&display);
+            let inset = block_inset(block, self.show_markdown);
             // Clone the cached row ranges (small vec); the wrap cache itself
             // stays borrowed-free for the rest of the frame. Ranges are in
             // *display* bytes.
@@ -2099,6 +2656,7 @@ impl Render for Editor {
             let empty_here = self.field == Field::Body
                 && !self.has_selection()
                 && self.cursor.0 == idx
+                && !continues_paragraph
                 && self.lines[idx].trim().is_empty();
             if empty_here && rows.len() == 1 {
                 let (byte_start, byte_end) = rows[0];
@@ -2113,39 +2671,130 @@ impl Render for Editor {
                             &this,
                             self.inserter_open,
                             cx,
+                            colors,
                         ))
-                        .child(self.render_row(
-                            RowKey::Body { line: idx, byte_start },
-                            slice,
-                            px(r#type::BODY_LINE),
-                            body_font,
-                            true,
-                            cx,
-                        )),
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .child(self.render_row(
+                                    RowKey::Body { line: idx, byte_start },
+                                    slice,
+                                    px(r#type::BODY_LINE),
+                                    body_font,
+                                    true,
+                                    false,
+                                    cx,
+                                ))
+                                .when(self.lines[idx].is_empty(), |row| {
+                                    row.child(
+                                        div().absolute().left_0().top_0()
+                                            .font_family(font::BODY)
+                                            .text_size(body_font)
+                                            .line_height(px(r#type::BODY_LINE))
+                                            .text_color(colors.placeholder)
+                                            .child("Write your story..."),
+                                    )
+                                }),
+                        ),
                 );
                 continue;
             }
+            let mut paragraph = div().flex().flex_col();
+            if continues_paragraph {
+                paragraph = paragraph.mt(-px(pt::LG));
+            }
             for (row_idx, (byte_start, byte_end)) in rows.iter().enumerate() {
                 let (byte_start, byte_end) = (*byte_start, *byte_end);
-                if toolbar_target == Some((idx, Some(row_idx))) {
-                    col = col.child(floating_toolbar::render_toolbar(&this, cx));
-                }
                 let slice: SharedString = display[byte_start..byte_end].to_string().into();
-                col = col.child(self.render_row(
-                    RowKey::Body { line: idx, byte_start },
+                let mut cell = div().relative();
+                if rtl {
+                    cell = cell.pr(inset);
+                } else {
+                    cell = cell.pl(inset);
+                }
+                if block == Block::Quote {
+                    cell = cell.text_color(colors.on_variant);
+                }
+                if !self.show_markdown {
+                    let marker = div().absolute();
+                    let marker = if rtl {
+                        marker.right_0()
+                    } else {
+                        marker.left_0()
+                    };
+                    match block {
+                        Block::Quote => {
+                            cell = cell
+                                .child(marker.top_0().bottom_0().w(px(2.0)).bg(colors.outline));
+                        }
+                        Block::Bullet if row_idx == 0 => {
+                            cell = cell.child(
+                                marker
+                                    .top((height - px(5.0)) / 2.0)
+                                    .size(px(5.0))
+                                    .rounded_full()
+                                    .bg(colors.on_variant),
+                            );
+                        }
+                        Block::Ordered(number) if row_idx == 0 => {
+                            cell = cell.child(
+                                marker
+                                    .top_0()
+                                    .h(height)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(body_font)
+                                    .text_color(colors.on_variant)
+                                    .child(format!("{number}.")),
+                            );
+                        }
+                        Block::Rule => {
+                            cell = cell.child(
+                                marker
+                                    .top(height / 2.0)
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .bg(colors.outline),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                cell = cell.child(self.render_row(
+                    RowKey::Body {
+                        line: idx,
+                        byte_start,
+                    },
                     slice,
-                    px(r#type::BODY_LINE),
-                    body_font,
+                    height,
+                    font_size,
+                    false,
                     false,
                     cx,
                 ));
+                // The chip floats over the column instead of taking a
+                // layout slot: inserting it inline shifted every row below
+                // the selection mid-drag, which moved the text out from
+                // under the pointer and froze the selection.
+                if toolbar_target == Some((idx, Some(row_idx))) {
+                    cell = cell.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(-TOOLBAR_OFFSET))
+                            .child(floating_toolbar::render_toolbar(&this, cx, colors)),
+                    );
+                }
+                paragraph = paragraph.child(cell);
             }
+            col = col.child(paragraph);
         }
 
         div()
             .flex_1()
             .h_full()
-            .bg(color::surface())
+            .bg(colors.surface)
             .flex()
             .justify_center()
             // Keep the writing column at its natural height: the default
@@ -2153,7 +2802,8 @@ impl Render for Editor {
             // the layout think there is nothing to scroll (scroll_max = 0
             // clamps every wheel delta back to zero).
             .items_start()
-            .px(px(pt::XL))
+            .pl(left)
+            .pr(right)
             .py(px(pt::SECTION))
             .id("editor-scroll")
             .overflow_y_scroll()
@@ -2170,6 +2820,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::do_paste))
             .on_action(cx.listener(Self::do_undo))
             .on_action(cx.listener(Self::do_redo))
+            .on_action(cx.listener(Self::do_toggle_markdown))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::focus_me))
             .child(col)
     }
@@ -2188,17 +2839,7 @@ pub(crate) fn split_at(s: &str, col: usize) -> (&str, &str) {
 /// Returns true for RTL scripts (Hebrew, Arabic incl. Persian/Urdu,
 /// presentation forms, and friends); everything else defaults to LTR.
 pub(crate) fn is_rtl_line(s: &str) -> bool {
-    for ch in s.chars() {
-        if super::bidi::is_rtl_char(ch) {
-            return true;
-        }
-        // Strong LTR: ASCII letters end the search (digits/neutrals and
-        // other scripts fall through to the LTR default below).
-        if ch.is_ascii_alphabetic() {
-            return false;
-        }
-    }
-    false
+    bidi::is_rtl_paragraph(s)
 }
 
 /// UTF-16 length (for `EntityInputHandler`, which speaks UTF-16 offsets).
@@ -2269,6 +2910,8 @@ struct BodyRow {
     height: Pixels,
     font_size: Pixels,
     grow: bool,
+    /// Paint in the generic monospace face (fenced code blocks).
+    mono: bool,
 }
 
 struct RowPaint {
@@ -2278,14 +2921,123 @@ struct RowPaint {
     /// Whole line to paint unmodified when the engine already produced
     /// visual (RTL) positions — bypasses the piece re-painting entirely.
     raw: Option<ShapedLine>,
+    bold_ranges: Vec<Range<usize>>,
+    italic_ranges: Vec<Range<usize>>,
+    text_color: gpui::Hsla,
     /// Selection x-ranges in row-local visual coords (possibly several).
     sel_quads: Vec<(Pixels, Pixels)>,
     /// Caret x in row-local visual coords, if the caret is on this row.
     cursor_x: Option<Pixels>,
-    /// Base direction of the logical line (auto-detected). RTL rows are
-    /// painted right-aligned: every row-local x gains
-    /// `max(0, bounds.size.width - vrow.width)` at paint time.
-    rtl: bool,
+    origin_x: Pixels,
+}
+
+impl RowPaint {
+    fn paint_text(
+        &self,
+        shaped: &ShapedLine,
+        byte_start: usize,
+        origin: gpui::Point<Pixels>,
+        height: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let piece_end = byte_start + shaped.len();
+        let overlaps = |ranges: &[Range<usize>]| {
+            let first = ranges.partition_point(|range| range.end <= byte_start);
+            ranges
+                .get(first)
+                .is_some_and(|range| range.start < piece_end)
+        };
+        let is_italic = |glyph: &gpui::ShapedGlyph| {
+            !glyph.is_emoji
+                && self
+                    .italic_ranges
+                    .iter()
+                    .any(|r| r.contains(&(byte_start + glyph.index)))
+        };
+        let italic = cx.try_global::<ItalicGlyphs>().is_some() && overlaps(&self.italic_ranges);
+        if italic {
+            // Keep the original layout and decorations for GPUI, omitting
+            // only the glyphs that will be painted with a slanted mask.
+            let mut plain = shaped.clone();
+            *plain = std::sync::Arc::new(gpui::LineLayout {
+                font_size: shaped.font_size,
+                width: shaped.width,
+                ascent: shaped.ascent,
+                descent: shaped.descent,
+                len: shaped.len(),
+                runs: shaped
+                    .runs
+                    .iter()
+                    .map(|run| gpui::ShapedRun {
+                        font_id: run.font_id,
+                        glyphs: run
+                            .glyphs
+                            .iter()
+                            .filter(|glyph| !is_italic(glyph))
+                            .cloned()
+                            .collect(),
+                    })
+                    .collect(),
+            });
+            let _ = plain.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+        } else {
+            let _ = shaped.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+        }
+        if !italic && !overlaps(&self.bold_ranges) {
+            return;
+        }
+
+        // Emphasis changes how glyphs are drawn, preserving their advances
+        // and contextual letter forms, including Persian joins.
+        let baseline = (height - shaped.ascent - shaped.descent) / 2.0 + shaped.ascent;
+        let bold_offset = point(shaped.font_size * 0.035, px(0.0));
+        let rasterizer = cx.try_global::<ItalicGlyphs>();
+        window.paint_layer(|window| {
+            for run in &shaped.runs {
+                for glyph in &run.glyphs {
+                    let byte = byte_start + glyph.index;
+                    let bold =
+                        !glyph.is_emoji && self.bold_ranges.iter().any(|r| r.contains(&byte));
+                    let glyph_origin = origin + glyph.position + point(px(0.0), baseline);
+                    if let Some(italic) = rasterizer.filter(|_| is_italic(glyph)) {
+                        let rtl = shaped.text[glyph.index..]
+                            .chars()
+                            .next()
+                            .is_some_and(bidi::is_rtl_char);
+                        italic.paint(
+                            window,
+                            glyph_origin,
+                            run.font_id,
+                            glyph,
+                            shaped.font_size,
+                            self.text_color,
+                            rtl,
+                        );
+                        if bold {
+                            italic.paint(
+                                window,
+                                glyph_origin + bold_offset,
+                                run.font_id,
+                                glyph,
+                                shaped.font_size,
+                                self.text_color,
+                                rtl,
+                            );
+                        }
+                    } else if bold {
+                        let _ = window.paint_glyph(
+                            glyph_origin + bold_offset,
+                            run.font_id,
+                            glyph.id,
+                            shaped.font_size,
+                            self.text_color,
+                        );
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl Element for BodyRow {
@@ -2322,7 +3074,7 @@ impl Element for BodyRow {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
@@ -2334,10 +3086,11 @@ impl Element for BodyRow {
             src_line: String,
             field_is_body: bool,
             cursor: (usize, usize),
+            cursor_here: bool,
+            preferred_x: Option<Pixels>,
             norm: Option<((usize, usize), (usize, usize))>,
             title_is_here: bool,
             title: String,
-            title_cursor: usize,
             rtl_title: bool,
         }
         let snap = self.editor.read_with(cx, |ed, _| {
@@ -2353,24 +3106,28 @@ impl Element for BodyRow {
                 src_line,
                 field_is_body: ed.field == Field::Body,
                 cursor: ed.cursor,
+                cursor_here: ed.caret_row() == self.key,
+                preferred_x: ed.caret_affinity.filter(|(key, _)| *key == self.key).map(|(_, x)| x),
                 norm: ed.norm_range(),
                 title_is_here: ed.field == Field::Title,
                 title: ed.title.clone(),
-                title_cursor: ed.title_cursor,
                 rtl_title: is_rtl_line(&ed.title),
             }
         });
         let style = window.text_style();
+        let colors = Palette::for_window(window);
         // Empty title renders the placeholder ("Enter title here…", passed
         // in as this row's text): paint it muted like the Stitch prompt.
         // Titles stay plain text (no Markdown).
         if matches!(self.key, RowKey::Title) {
             let placeholder_title = snap.title.is_empty();
+            let mut font = prose_font(style.font(), Block::Text);
+            font.weight = gpui::FontWeight::BOLD;
             let run = TextRun {
                 len: self.text.len(),
-                font: style.font(),
+                font,
                 color: if placeholder_title {
-                    color::placeholder().into()
+                    colors.placeholder.into()
                 } else {
                     style.color
                 },
@@ -2385,28 +3142,36 @@ impl Element for BodyRow {
                 None,
             );
             let vp = bidi::shaped_visual_pieces(&shaped);
-            let cx_ = if snap.title_is_here {
-                Some(bidi::caret_x(
-                    &vp.vrow,
-                    byte_col(&snap.title, snap.title_cursor),
-                ))
-            } else {
-                None
-            };
+            let (origin_x, cursor_x) =
+                self.editor.read(cx).title_layout(&bounds, &vp.vrow, snap.rtl_title);
+            let sel_quads = snap
+                .norm
+                .filter(|_| snap.title_is_here)
+                .map(|(s, e)| {
+                    bidi::selection_quads(
+                        &vp.vrow,
+                        byte_col(&snap.title, s.1),
+                        byte_col(&snap.title, e.1),
+                    )
+                })
+                .unwrap_or_default();
             return Some(RowPaint {
                 vrow: vp.vrow,
                 pieces: vp.pieces,
                 raw: vp.raw,
-                sel_quads: Vec::new(),
-                cursor_x: cx_,
-                rtl: snap.rtl_title,
+                bold_ranges: Vec::new(),
+                italic_ranges: Vec::new(),
+                text_color: style.color,
+                sel_quads,
+                cursor_x,
+                origin_x,
             });
         }
         let RowKey::Body { line, byte_start: disp_start } = self.key else {
             // Image keys never reach BodyRow (pictures render as `img`).
             return None;
         };
-        // Display slice for this wrap row (markers stripped). `self.text`
+        // Display slice for this wrap row. `self.text`
         // was built from the same view cache in `render`, so lengths agree;
         // clamp defensively against a stale frame.
         let Some(view) = snap.view else {
@@ -2414,34 +3179,31 @@ impl Element for BodyRow {
         };
         let disp_end = (disp_start + self.text.len()).min(view.display.len());
         let disp_start = disp_start.min(disp_end);
-        let runs = Editor::display_runs(
-            &view,
-            disp_start,
-            disp_end,
-            style.font(),
-            style.color,
-        );
-        let runs = if runs.is_empty() {
-            vec![TextRun {
-                len: disp_end.saturating_sub(disp_start),
-                font: style.font(),
-                color: style.color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }]
+        let mut bold_ranges = Vec::new();
+        let mut italic_ranges = Vec::new();
+        for (range, style) in view.runs.iter().filter_map(|run| {
+            let start = run.range.start.max(disp_start);
+            let end = run.range.end.min(disp_end);
+            (start < end).then(|| ((start - disp_start)..(end - disp_start), run.style))
+        }) {
+            if style.bold {
+                bold_ranges.push(range.clone());
+            }
+            if style.italic {
+                italic_ranges.push(range);
+            }
+        }
+        let base_font = if self.mono {
+            mono_font(style.font())
         } else {
-            runs
+            prose_font(style.font(), view.block)
         };
+        let runs = Editor::display_runs(&view, disp_start, disp_end, base_font, style.color, colors);
         let slice: SharedString = view.display[disp_start..disp_end].to_string().into();
-        let shaped = window
-            .text_system()
-            .shape_line(slice, self.font_size, &runs, None);
-        let vp = bidi::shaped_visual_pieces(&shaped);
-        let vrow = &vp.vrow;
-
-        // Base direction follows what is painted (display text).
         let rtl = is_rtl_line(&view.display);
+        let shaped = bidi::shape_in_paragraph(window.text_system(), slice, self.font_size, &runs, rtl);
+        let vp = bidi::shaped_visual_pieces_in_paragraph(&shaped, Some(rtl));
+        let vrow = &vp.vrow;
         let row_disp_end = disp_end;
         let sel_quads = snap
             .norm
@@ -2492,7 +3254,8 @@ impl Element for BodyRow {
                 Some(bidi::selection_quads(&vrow, d0 - disp_start, d1 - disp_start))
             })
             .unwrap_or_default();
-        let cursor_x = if snap.field_is_body && snap.cursor.0 == line {
+        let origin_x = Editor::row_origin_x(&bounds, vrow, rtl);
+        let cursor_x = if snap.field_is_body && snap.cursor_here {
             let cb = snap
                 .src_line
                 .char_indices()
@@ -2501,7 +3264,8 @@ impl Element for BodyRow {
                 .unwrap_or(snap.src_line.len());
             let db = view.source_to_display(cb);
             if db >= disp_start && db <= row_disp_end {
-                Some(bidi::caret_x(&vrow, db - disp_start))
+                let preferred = snap.preferred_x.map(|x| x - origin_x);
+                Some(bidi::caret_x_near(vrow, db - disp_start, preferred))
             } else {
                 None
             }
@@ -2512,9 +3276,12 @@ impl Element for BodyRow {
             vrow: vp.vrow,
             pieces: vp.pieces,
             raw: vp.raw,
+            bold_ranges,
+            italic_ranges,
+            text_color: style.color,
             sel_quads,
             cursor_x,
-            rtl,
+            origin_x,
         })
     }
 
@@ -2528,7 +3295,7 @@ impl Element for BodyRow {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(mut paint) = prepaint.take() else {
+        let Some(paint) = prepaint.take() else {
             return;
         };
         // Record geometry for the row mouse handlers.
@@ -2539,13 +3306,7 @@ impl Element for BodyRow {
         // (Other rows keep direct key events via the editor key handler.)
         {
             let ed = self.editor.read(cx);
-            let is_cursor_row = match self.key {
-                RowKey::Title => ed.field == Field::Title,
-                RowKey::Body { line, .. } => {
-                    ed.field == Field::Body && ed.cursor.0 == line
-                }
-                RowKey::Image { .. } => false,
-            };
+            let is_cursor_row = ed.caret_row() == self.key;
             if is_cursor_row {
                 window.handle_input(
                     &ed.focus,
@@ -2554,59 +3315,70 @@ impl Element for BodyRow {
                 );
             }
         }
-        // Right-align RTL rows: shift every row-local x by the leftover.
-        let over = bounds.size.width - paint.vrow.width;
-        let dx = if paint.rtl && over > px(0.0) {
-            over
-        } else {
-            px(0.0)
-        };
-        for (x0, x1) in &paint.sel_quads {
-            window.paint_quad(fill(
-                Bounds::from_corners(
-                    point(bounds.left() + dx + *x0, bounds.top()),
-                    point(bounds.left() + dx + *x1, bounds.bottom()),
-                ),
-                color::selection(),
-            ));
-        }
-        // Paint. Real-engine RTL lines already carry visual positions: paint
-        // the whole line unmodified (`raw`); the piece path only exists for
-        // fake/test shapers that lay glyphs out in logical order.
-        if let Some(raw) = paint.raw.take() {
-            raw.paint(
-                point(bounds.left() + dx, bounds.top()),
+        let colors = Palette::for_window(window);
+        let x = paint.origin_x;
+        let backgrounds = paint.raw.iter().map(|line| (px(0.0), line)).chain(
+            paint
+                .vrow
+                .pieces
+                .iter()
+                .zip(&paint.pieces)
+                .map(|(slot, line)| (slot.x, line)),
+        );
+        for (offset, line) in backgrounds {
+            let _ = line.paint_background(
+                point(x + offset, bounds.top()),
                 self.height,
                 gpui::TextAlign::Left,
                 None,
                 window,
                 cx,
-            )
-            .unwrap_or(());
+            );
+        }
+        for (x0, x1) in &paint.sel_quads {
+            window.paint_quad(fill(
+                Bounds::from_corners(
+                    point(x + *x0, bounds.top()),
+                    point(x + *x1, bounds.bottom()),
+                ),
+                colors.selection,
+            ));
+        }
+        // Paint. Real-engine RTL lines already carry visual positions: paint
+        // the whole line unmodified (`raw`); the piece path only exists for
+        // fake/test shapers that lay glyphs out in logical order.
+        if let Some(raw) = &paint.raw {
+            paint.paint_text(
+                raw,
+                0,
+                point(x, bounds.top()),
+                self.height,
+                window,
+                cx,
+            );
         } else {
             // Paint grapheme pieces in visual (left→right) order.
             for (vp, sp) in paint.vrow.pieces.iter().zip(paint.pieces.iter()) {
-                sp.paint(
-                    point(bounds.left() + dx + vp.x, bounds.top()),
+                paint.paint_text(
+                    sp,
+                    vp.byte_range.start,
+                    point(x + vp.x, bounds.top()),
                     self.height,
-                    gpui::TextAlign::Left,
-                    None,
                     window,
                     cx,
-                )
-                .unwrap_or(());
+                );
             }
         }
         let ed = self.editor.read(cx);
         let show_caret =
             paint.cursor_x.is_some() && paint.sel_quads.is_empty() && ed.focus.is_focused(window);
-        if let (Some(x), true) = (paint.cursor_x, show_caret) {
+        if let (Some(caret_x), true) = (paint.cursor_x, show_caret) {
             window.paint_quad(fill(
                 Bounds::new(
-                    point(bounds.left() + dx + x, bounds.top() + px(2.0)),
+                    point(x + caret_x, bounds.top() + px(2.0)),
                     size(px(2.0), bounds.bottom() - bounds.top() - px(4.0)),
                 ),
-                color::on_surface(),
+                colors.on_surface,
             ));
         }
     }
@@ -2693,14 +3465,432 @@ mod ui_key_tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn markdown_emphasis_preserves_the_body_face_in_both_display_modes() {
+        let text_system = gpui_platform::headless().text_system();
+        let text_system = gpui::WindowTextSystem::new(text_system);
+        for word in ["test", "فارسی"] {
+            let source = format!("{word} **{word}** *{word}*");
+            for show_markers in [false, true] {
+                let view = if show_markers {
+                    markdown::line_view_with_markers(&source)
+                } else {
+                    markdown::line_view(&source)
+                };
+                let runs = Editor::display_runs(
+                    &view,
+                    0,
+                    view.display.len(),
+                    gpui::Font::default(),
+                    Palette::for_appearance(gpui::WindowAppearance::Dark).on_surface.into(),
+                    Palette::for_appearance(gpui::WindowAppearance::Dark),
+                );
+                assert_eq!(
+                    runs[0].font,
+                    gpui::Font::default(),
+                    "unformatted body text should keep the system font"
+                );
+                let shaped =
+                    text_system.shape_line(view.display.clone().into(), px(20.0), &runs, None);
+                let mut words = view.display.match_indices(word);
+                let font_for_word = |(offset, text): (usize, &str)| {
+                    let range = offset..offset + text.len();
+                    shaped
+                        .runs
+                        .iter()
+                        .find(|run| run.glyphs.iter().any(|glyph| range.contains(&glyph.index)))
+                        .unwrap()
+                        .font_id
+                };
+                let regular = font_for_word(words.next().unwrap());
+                let bold = font_for_word(words.next().unwrap());
+                let italic = font_for_word(words.next().unwrap());
+                assert_eq!(
+                    bold, regular,
+                    "{word} should keep the body font when bold (markers {show_markers})"
+                );
+                assert_eq!(
+                    italic, regular,
+                    "{word} should keep the body font when italic (markers {show_markers})"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persian_mouse_selection_uses_painted_word_edges() {
+        let colors = Palette::for_appearance(gpui::WindowAppearance::Dark);
+        let phrase = "سلام من محمد شبانه‌ی ارانی هستم";
+        let view = markdown::line_view(phrase);
+        let runs = Editor::display_runs(
+            &view,
+            0,
+            phrase.len(),
+            gpui::Font::default(),
+            colors.on_surface.into(),
+            colors,
+        );
+        let text_system = gpui::WindowTextSystem::new(gpui_platform::headless().text_system());
+        let shaped = text_system.shape_line(phrase.into(), px(20.0), &runs, None);
+        let visual = bidi::shaped_visual_pieces(&shaped);
+        let word_start = phrase.find("شبانه‌ی").unwrap();
+        let word_end = word_start + "شبانه‌ی".len();
+        let glyph_x = |index| {
+            shaped
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .filter(|glyph| glyph.index == index)
+                .map(|glyph| glyph.position.x)
+                .reduce(Pixels::min)
+                .unwrap()
+        };
+        // The space before the word is to its visual right. The final
+        // letter is at the word's visual left.
+        assert_eq!(
+            bidi::byte_for_x(&visual.vrow, glyph_x(word_start - 1), false),
+            word_start,
+        );
+        assert_eq!(
+            bidi::byte_for_x(&visual.vrow, glyph_x(word_end - 'ی'.len_utf8()), false),
+            word_end,
+        );
+        assert_eq!(bidi::caret_x(&visual.vrow, 0), shaped.width());
+        assert_eq!(bidi::caret_x(&visual.vrow, phrase.len()), px(0.0));
+    }
+
+    #[gpui::test]
+    fn bold_keeps_selected_persian_spacing_outside_markers(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-persian-bold-spacing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "سلام من محمد شبانه‌ی ارانی هستم\n");
+        let doc = OpenDoc::load(&path).unwrap();
+        cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor.field = Field::Body;
+            editor.anchor = Some((0, "سلام من محمد".chars().count()));
+            editor.cursor = (0, "سلام من محمد شبانه‌ی ".chars().count());
+            editor.wrap_selection("**", "**", cx);
+            assert_eq!(editor.lines[0], "سلام من محمد **شبانه‌ی** ارانی هستم");
+            editor.wrap_selection("**", "**", cx);
+            assert_eq!(editor.lines[0], "سلام من محمد شبانه‌ی ارانی هستم");
+            editor
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn ctrl_enter_creates_a_hard_break_instead_of_paragraph_spacing(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-hard-break");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "سلامدنیا\n");
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor
+        });
+        let window = cx
+            .update(|cx| {
+                crate::bind_shortcuts(cx);
+                let editor = editor.clone();
+                cx.open_window(gpui::WindowOptions::default(), move |_, _| editor)
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("left left left left ctrl-enter");
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.lines.clone()),
+            ["سلام  ", "دنیا"]
+        );
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.cursor), (1, 0));
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.line_view(0).unwrap().display.clone()),
+            "سلام"
+        );
+        let first = cx.debug_bounds("row-0-0").unwrap();
+        let second = cx.debug_bounds("row-1-0").unwrap();
+        assert_eq!(first.bottom(), second.top());
+        cx.simulate_keystrokes("ctrl-s");
+        assert_eq!(OpenDoc::load(&path).unwrap().body, "سلام  \nدنیا");
+        cx.simulate_keystrokes("ctrl-shift-m");
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.line_view(0).unwrap().display.clone()),
+            "سلام  "
+        );
+        cx.simulate_keystrokes("ctrl-shift-m");
+
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.clone()), ["سلامدنیا"]);
+        cx.simulate_keystrokes("home left left left left enter");
+        cx.run_until_parked();
+        let first = cx.debug_bounds("row-0-0").unwrap();
+        let second = cx.debug_bounds("row-1-0").unwrap();
+        assert!(second.top() > first.bottom());
+
+        cx.simulate_keystrokes("end ctrl-enter ctrl-s");
+        let doc = OpenDoc::load(&path).unwrap();
+        assert_eq!(doc.body, "سلام\nدنیا  \n");
+        editor.update(&mut cx.to_async(), |ed, cx| ed.open(doc, cx));
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.len()), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn inserter_opens_a_quote_ready_for_typing(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-quote-inserter");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "");
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor.set_inserter_open(true, cx);
+            editor
+        });
+        let window = cx
+            .update(|cx| {
+                let editor = editor.clone();
+                cx.open_window(gpui::WindowOptions::default(), move |_, _| editor)
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let quote = cx.debug_bounds("inserter-quote").expect("quote button");
+        cx.simulate_click(quote.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.cursor), (0, 2));
+        cx.simulate_input("متن نقل‌قول");
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines[0].clone()), "> متن نقل‌قول");
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.line_view(0).unwrap().block),
+            Block::Quote
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn applying_a_heading_level_replaces_the_existing_marker(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-heading-level");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "## **تیتر** ##\n");
+        let doc = OpenDoc::load(&path).unwrap();
+        cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor.toggle_prefix("# ", cx);
+            assert_eq!(editor.lines[0], "# **تیتر**");
+            editor.toggle_prefix("# ", cx);
+            assert_eq!(editor.lines[0], "**تیتر**");
+            editor
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn write_doc(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, format!("+++\ntitle = \"T\"\n+++\n{body}")).unwrap();
         path
     }
 
-    /// Regression test for the End/Home bug: on RTL lines End must go to
-    /// the logical line end (not the visual start), Home to logical start.
+    #[gpui::test]
+    async fn editing_shortcuts_work_in_body_and_title(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-editing-shortcuts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "alpha beta\nمی‌روم خانه";
+        let path = write_doc(&dir, "post.md", body);
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor
+        });
+        let window = cx
+            .update(|cx| {
+                crate::bind_shortcuts(cx);
+                let editor = editor.clone();
+                cx.open_window(gpui::WindowOptions::default(), move |_, _| editor)
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let word_key = if cfg!(target_os = "macos") {
+            "alt"
+        } else {
+            "ctrl"
+        };
+        cx.simulate_keystrokes(&format!("{word_key}-shift-right"));
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.selected_text()), "alpha");
+        cx.simulate_keystrokes("right down home");
+        cx.simulate_keystrokes(&format!("{word_key}-shift-left"));
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.selected_text()), "می‌روم");
+
+        let select_document_end = if cfg!(target_os = "macos") {
+            "cmd-up cmd-shift-down"
+        } else {
+            "ctrl-home ctrl-shift-end"
+        };
+        cx.simulate_keystrokes(select_document_end);
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.selected_text()), body);
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(body)
+        );
+        cx.simulate_input("replacement");
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.lines.join("\n")),
+            "replacement"
+        );
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.join("\n")), body);
+        cx.simulate_keystrokes("ctrl-y");
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.lines.join("\n")),
+            "replacement"
+        );
+        cx.simulate_keystrokes(&format!("end {word_key}-backspace"));
+        assert!(editor.read_with(&cx, |ed, _| ed.lines[0].is_empty()));
+
+        cx.simulate_keystrokes("shift-tab ctrl-a");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.selected_text()), "T");
+        cx.simulate_input("Title");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.title.clone()), "Title");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn double_click_selects_the_visible_persian_word(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-double-click");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "سلام **می‌روم** خانه\n");
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor
+        });
+        let window = cx
+            .update(|cx| {
+                let editor = editor.clone();
+                cx.open_window(gpui::WindowOptions::default(), move |_, _| editor)
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let position = editor.read_with(&cx, |ed, _| {
+            let key = RowKey::Body {
+                line: 0,
+                byte_start: 0,
+            };
+            let (bounds, row) = &ed.row_geoms[&key];
+            let byte = "سلام ".len();
+            let glyph = row
+                .pieces
+                .iter()
+                .find(|p| p.byte_range.start == byte)
+                .unwrap();
+            let right_align = (bounds.size.width - row.width).max(px(0.0));
+            point(
+                bounds.left() + right_align + glyph.x + glyph.width / 2.0,
+                bounds.center().y,
+            )
+        });
+        cx.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.selected_text()), "می‌روم");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn wrapped_persian_paragraph_uses_visual_rows_for_selection(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-wrapped-persian");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "می‌روم به خانه و با Rust 2026 یک متن **فارسی** می‌نویسم. ".repeat(5);
+        let path = write_doc(&dir, "post.md", &body);
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor
+        });
+        let window = cx.update(|cx| {
+            let editor = editor.clone();
+            cx.open_window(gpui::WindowOptions::default(), move |_, _| editor)
+        }).await.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(size(px(480.0), px(600.0)));
+        cx.run_until_parked();
+
+        let (start, end, latin_click) = editor.read_with(&cx, |ed, _| {
+            let rows = &ed.wrap_cache.as_ref().unwrap().2[0];
+            assert!(rows.len() > 2, "the paragraph must fit across several rows");
+            let display = &ed.line_view(0).unwrap().display;
+            assert_eq!(rows.last().unwrap().1, display.len());
+            assert!(rows.windows(2).all(|p| p[0].1 == p[1].0));
+            let bounds = |row: usize| {
+                let key = RowKey::Body { line: 0, byte_start: rows[row].0 };
+                let (bounds, geometry) = &ed.row_geoms[&key];
+                assert!(geometry.width <= bounds.size.width + px(1.0));
+                (bounds, geometry)
+            };
+            let (first, _) = bounds(0);
+            let (second, geometry) = bounds(1);
+            assert_eq!(first.bottom(), second.top(), "wrapped rows share the paragraph leading");
+            let x = Editor::row_origin_x(second, geometry, true);
+            let piece = geometry.pieces.iter().find(|p| p.width > px(2.0)).unwrap();
+            let rust = display.find("Rust").unwrap();
+            let (idx, (byte_start, _)) = rows.iter().enumerate()
+                .find(|(_, (start, end))| (*start..*end).contains(&rust)).unwrap();
+            let (latin_row, latin_geometry) = bounds(idx);
+            let r = latin_geometry.pieces.iter()
+                .find(|p| p.byte_range.start == rust - byte_start).unwrap();
+            let latin_x = Editor::row_origin_x(latin_row, latin_geometry, true);
+            (
+                first.center(),
+                point(x + piece.x + piece.width / 2.0, second.center().y),
+                point(latin_x + r.x + r.width * 0.25, latin_row.center().y),
+            )
+        });
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+        assert!(editor.read_with(&cx, |ed, _| ed.has_selection()));
+
+        cx.simulate_keystrokes("home shift-down");
+        assert!(editor.read_with(&cx, |ed, _| {
+            ed.cursor.0 == 0 && ed.has_selection()
+                && matches!(ed.caret_row(), RowKey::Body { byte_start, .. } if byte_start > 0)
+        }));
+
+        cx.simulate_mouse_down(latin_click, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(latin_click, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_keystrokes("shift-right");
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.selected_text()), "R");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End/Home use the logical ends of RTL lines.
     #[gpui::test]
     async fn home_end_use_logical_line_ends(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join("santuri-key-test");
@@ -2905,6 +4095,318 @@ mod ui_key_tests {
 
     /// WYSIWYG: a picture-only line is an image block (no text rows).
     #[gpui::test]
+    async fn code_fence_is_literal_and_fences_classified(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-wysiwyg-code");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(
+            &dir,
+            "post.md",
+            "intro\n```bash\nunzip *x*\n```\nout\n",
+        );
+
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut ed = Editor::new(cx);
+            ed.open(doc, cx);
+            ed
+        });
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    gpui::WindowOptions::default(),
+                    {
+                        let editor = editor.clone();
+                        move |_, _| editor.clone()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        // Fences are classified, and code bodies skip inline Markdown so
+        // `*x*` paints literally instead of turning italic.
+        let (kinds, display, runs) = editor.read_with(&cx, |ed, _| {
+            let view = ed.line_view(2).unwrap();
+            (
+                markdown::line_kinds(&ed.lines),
+                view.display.clone(),
+                view.runs.len(),
+            )
+        });
+        assert_eq!(kinds[1], markdown::LineKind::FenceOpen);
+        assert_eq!(kinds[2], markdown::LineKind::Code);
+        assert_eq!(kinds[3], markdown::LineKind::FenceClose);
+        assert_eq!(display, "unzip *x*");
+        assert_eq!(runs, 0, "code lines must not get inline styling");
+
+        // Every code line still has paint rows (it renders inside the box).
+        let rows = editor.read_with(&cx, |ed, _| {
+            ed.wrap_cache
+                .as_ref()
+                .and_then(|(_, _, all)| all.get(2).cloned())
+        });
+        assert!(rows.is_some_and(|r| !r.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn toolbar_click_wraps_the_selection(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-toolbar-click");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "hello world\n");
+
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut ed = Editor::new(cx);
+            ed.open(doc, cx);
+            ed
+        });
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    gpui::WindowOptions::default(),
+                    {
+                        let editor = editor.clone();
+                        move |_, _| editor.clone()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        // Select "world" and make sure the chip is on screen.
+        editor.update(&mut cx.to_async(), |ed, cx| {
+            ed.field = Field::Body;
+            ed.anchor = Some((0, 6));
+            ed.cursor = (0, 11);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bold = cx
+            .debug_bounds("tool-0")
+            .expect("Bold button should be painted for a selection");
+        cx.simulate_click(bold.center(), gpui::Modifiers::none());
+
+        let line = editor.read_with(&cx, |ed, _| ed.lines[0].clone());
+        assert_eq!(line, "hello **world**");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn toolbar_floats_above_selection_without_reflow(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-toolbar-float");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "hello world\n");
+
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut ed = Editor::new(cx);
+            ed.open(doc, cx);
+            ed
+        });
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    gpui::WindowOptions::default(),
+                    {
+                        let editor = editor.clone();
+                        move |_, _| editor.clone()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let before = cx.debug_bounds("row-0-0").expect("body row");
+        editor.update(&mut cx.to_async(), |ed, cx| {
+            ed.field = Field::Body;
+            ed.anchor = Some((0, 6));
+            ed.cursor = (0, 11);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // The regression: inserting the chip inline pushed every row down
+        // mid-drag, so the pointer ended up over the chip and the selection
+        // froze. The chip must float above the row without moving it.
+        let after = cx.debug_bounds("row-0-0").expect("body row after selection");
+        assert_eq!(
+            before.top(),
+            after.top(),
+            "showing the toolbar must not reflow the text"
+        );
+        let chip = cx.debug_bounds("tool-0").expect("Bold button");
+        assert!(
+            chip.bottom() <= after.top(),
+            "chip must float above the selected row"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn bold_twice_toggles_off(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-toolbar-toggle");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "hello world\n");
+
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut ed = Editor::new(cx);
+            ed.open(doc, cx);
+            ed
+        });
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    gpui::WindowOptions::default(),
+                    {
+                        let editor = editor.clone();
+                        move |_, _| editor.clone()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        editor.update(&mut cx.to_async(), |ed, cx| {
+            ed.field = Field::Body;
+            ed.anchor = Some((0, 6));
+            ed.cursor = (0, 11);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bold = cx.debug_bounds("tool-0").expect("Bold button");
+        cx.simulate_click(bold.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.lines[0].clone()),
+            "hello **world**"
+        );
+        // Second press removes the markers instead of nesting `****`.
+        let bold = cx.debug_bounds("tool-0").expect("Bold button again");
+        cx.simulate_click(bold.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.lines[0].clone()),
+            "hello world"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn bold_toggles_off_hugging_markers(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-toolbar-unhug");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "**bold** rest\n");
+
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut ed = Editor::new(cx);
+            ed.open(doc, cx);
+            ed
+        });
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    gpui::WindowOptions::default(),
+                    {
+                        let editor = editor.clone();
+                        move |_, _| editor.clone()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        // Select only the visible word; the `**` hug it from outside.
+        editor.update(&mut cx.to_async(), |ed, cx| {
+            ed.field = Field::Body;
+            ed.anchor = Some((0, 2));
+            ed.cursor = (0, 6);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bold = cx.debug_bounds("tool-0").expect("Bold button");
+        cx.simulate_click(bold.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(&cx, |ed, _| ed.lines[0].clone()),
+            "bold rest"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn mouse_drag_selection_then_toolbar_bold(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-toolbar-drag");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "hello world\n");
+
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut ed = Editor::new(cx);
+            ed.open(doc, cx);
+            ed
+        });
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    gpui::WindowOptions::default(),
+                    {
+                        let editor = editor.clone();
+                        move |_, _| editor.clone()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        // Drag across the body line with the real mouse path.
+        let row = cx.debug_bounds("row-0-0").expect("body row");
+        let y = row.center().y;
+        let start = gpui::point(row.left() + px(2.0), y);
+        let end = gpui::point(row.right() - px(2.0), y);
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            editor.read_with(&cx, |ed, _| ed.has_selection()),
+            "drag must produce a selection"
+        );
+        let bold = cx.debug_bounds("tool-0").expect("Bold button");
+        cx.simulate_click(bold.center(), gpui::Modifiers::none());
+        let line = editor.read_with(&cx, |ed, _| ed.lines[0].clone());
+        assert_eq!(line, "**hello world**");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
     async fn image_block_has_no_text_rows(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join("santuri-wysiwyg-img");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3070,6 +4572,13 @@ mod ui_key_tests {
             off_after.y < off_before.y,
             "wheel down must move the canvas scroll offset up, before={off_before:?} after={off_after:?}"
         );
+        cx.simulate_keystrokes("shift-pagedown");
+        cx.run_until_parked();
+        assert!(editor.read_with(&cx, |ed, _| ed.cursor.0 > 0 && ed.has_selection()));
+        cx.simulate_keystrokes("pageup");
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(&cx, |ed, _| ed.cursor), (0, 0));
+        assert!(!editor.read_with(&cx, |ed, _| ed.has_selection()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,7 +6,8 @@
 use gpui::{ClickEvent, Context, Div, Role, Stateful, div, prelude::*, px};
 
 use crate::Root;
-use crate::theme::{color, pt, r#type, radius};
+use crate::theme::r#type::TextTokens;
+use crate::theme::{color::Palette, pt, radius};
 
 /// Banner column for every pending notice, or `None` when empty (so the
 /// caller can `.children(...)` it away). Each row is an `Alert`; each × is
@@ -15,7 +16,11 @@ use crate::theme::{color, pt, r#type, radius};
 /// Takes `&Root` directly: callers pass their already-borrowed `self`
 /// instead of going through the entity, which would panic ("cannot read
 /// while already being updated") inside `Root::render`.
-pub fn render_notices(root: &Root, cx: &mut Context<Root>) -> Option<Stateful<Div>> {
+pub fn render_notices(
+    root: &Root,
+    cx: &mut Context<Root>,
+    colors: Palette,
+) -> Option<Stateful<Div>> {
     let texts: Vec<String> = root.notices().iter().map(|n| n.text.clone()).collect();
     if texts.is_empty() {
         return None;
@@ -28,7 +33,7 @@ pub fn render_notices(root: &Root, cx: &mut Context<Root>) -> Option<Stateful<Di
         .px(px(pt::LG))
         .pt(px(pt::SM))
         .gap(px(pt::XS))
-        .bg(color::surface());
+        .bg(colors.surface);
     for (idx, text) in texts.iter().enumerate() {
         col = col.child(
             div()
@@ -41,14 +46,14 @@ pub fn render_notices(root: &Root, cx: &mut Context<Root>) -> Option<Stateful<Di
                 .justify_between()
                 .gap(px(pt::MD))
                 .rounded(px(radius::DEFAULT))
-                .bg(color::container())
+                .bg(colors.container)
                 .px(px(pt::MD))
                 .py(px(pt::SM))
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(r#type::LABEL_SIZE))
-                        .text_color(color::on_surface())
+                        .label_lg()
+                        .text_color(colors.on_surface)
                         .child(text.clone()),
                 )
                 .child(
@@ -61,14 +66,12 @@ pub fn render_notices(root: &Root, cx: &mut Context<Root>) -> Option<Stateful<Di
                         .justify_center()
                         .size(px(28.0))
                         .rounded(px(radius::FULL))
-                        .text_size(px(r#type::LABEL_SIZE))
-                        .text_color(color::on_variant())
+                        .label_lg()
+                        .text_color(colors.on_variant)
                         .cursor_pointer()
-                        .on_click(cx.listener(
-                            move |root, _: &ClickEvent, _, cx| {
-                                root.dismiss_notice(idx, cx);
-                            },
-                        ))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.dismiss_notice(idx, cx);
+                        }))
                         .child("×"),
                 ),
         );

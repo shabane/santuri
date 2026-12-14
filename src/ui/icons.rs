@@ -31,6 +31,9 @@ pub fn css(c: Rgba) -> String {
 }
 
 define_icon!(panel, "panel.svg");
+define_icon!(logo, "logo.svg");
+define_icon!(chevron_down, "chevron-down.svg");
+define_icon!(tag, "tag.svg");
 define_icon!(eye, "eye.svg");
 define_icon!(sliders, "sliders.svg");
 define_icon!(pen, "pen.svg");
@@ -51,8 +54,23 @@ mod tests {
     // silently render as nothing. Parse every template (after the same
     // `currentColor` tinting the runtime path applies).
     const ICONS: &[&str] = &[
-        "panel", "eye", "sliders", "pen", "article", "plus", "x", "image", "code", "more",
-        "link", "list", "quote", "folder",
+        "panel",
+        "logo",
+        "chevron-down",
+        "tag",
+        "eye",
+        "sliders",
+        "pen",
+        "article",
+        "plus",
+        "x",
+        "image",
+        "code",
+        "more",
+        "link",
+        "list",
+        "quote",
+        "folder",
     ];
 
     #[test]
@@ -62,9 +80,10 @@ mod tests {
         let opt = usvg::Options::default();
         for name in ICONS {
             let path = format!("assets/icons/{name}.svg");
-            let raw = std::fs::read(&path)
-                .unwrap_or_else(|_| panic!("missing icon file: {path}"));
-            let tinted = String::from_utf8(raw).unwrap().replace("currentColor", "#E5E5E5");
+            let raw = std::fs::read(&path).unwrap_or_else(|_| panic!("missing icon file: {path}"));
+            let tinted = String::from_utf8(raw)
+                .unwrap()
+                .replace("currentColor", "#E5E5E5");
             usvg::Tree::from_data(tinted.as_bytes(), &opt)
                 .unwrap_or_else(|e| panic!("icon {name} failed to parse: {e}"));
         }

@@ -3,19 +3,26 @@
 //! lines 222-257. Sidebar toggle and settings collapse now mutate `Root`;
 //! Live Preview (eye) and Publish stay visual until Phase 6 (ADR-003).
 
-use gpui::{ClickEvent, Context, Entity, IntoElement, Role, Window, div, prelude::*, px};
+use gpui::{
+    ClickEvent, Context, Div, Entity, IntoElement, Role, Window, deferred, div, prelude::*, px,
+};
 
 use crate::Root;
-use crate::theme::{color, pt, radius, r#type};
+use crate::theme::r#type::TextTokens;
+use crate::theme::{color::Palette, pt, radius};
 use crate::ui::icons;
 
 pub struct TopBar {
     root: Option<Entity<Root>>,
+    drafts_open: bool,
 }
 
 impl TopBar {
     pub fn new() -> Self {
-        Self { root: None }
+        Self {
+            root: None,
+            drafts_open: false,
+        }
     }
 
     pub fn set_root(&mut self, root: Entity<Root>) {
@@ -23,6 +30,7 @@ impl TopBar {
     }
 
     fn toggle_sidebar(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.drafts_open = false;
         if let Some(root) = self.root.clone() {
             root.update(cx, |root, cx| root.toggle_sidebar(cx));
         }
@@ -45,17 +53,133 @@ impl TopBar {
             root.update(cx, |root, cx| root.publish(cx));
         }
     }
+
+    fn drafts_switcher(&self, cx: &mut Context<Self>, colors: Palette) -> Div {
+        let trigger = div()
+            .id("drafts-trigger")
+            .debug_selector(|| "drafts-trigger".into())
+            .role(Role::Button)
+            .aria_expanded(self.drafts_open)
+            .flex()
+            .items_center()
+            .gap(px(pt::XS))
+            .px(px(pt::SM))
+            .py(px(pt::XS))
+            .rounded(px(radius::DEFAULT))
+            .label_lg()
+            .text_color(colors.on_variant)
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.container))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.drafts_open = !this.drafts_open;
+                cx.notify();
+            }))
+            .child(icons::article(colors.on_variant).size(px(18.0)))
+            .child("Drafts")
+            .child(icons::chevron_down(colors.on_variant).size(px(16.0)));
+        let mut switcher = div().relative().child(trigger);
+        if self.drafts_open
+            && let Some(root) = self.root.clone()
+        {
+            let (mut drafts, selected) = root.read_with(cx, |root, _| {
+                (
+                    root.files
+                        .iter()
+                        .filter(|file| file.draft)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    root.selected.clone(),
+                )
+            });
+            drafts.sort_by_cached_key(|draft| {
+                std::cmp::Reverse(
+                    std::fs::metadata(&draft.path)
+                        .and_then(|m| m.modified())
+                        .ok(),
+                )
+            });
+            let mut menu = div()
+                .absolute()
+                .left_0()
+                .top_full()
+                .mt(px(pt::SM))
+                .w(px(288.0))
+                .rounded(px(radius::DEFAULT))
+                .bg(colors.drawer)
+                .border_1()
+                .border_color(colors.outline_variant)
+                .p(px(pt::SM))
+                .occlude()
+                .flex()
+                .flex_col()
+                .gap(px(pt::XS))
+                .child(
+                    div()
+                        .px(px(pt::SM))
+                        .py(px(pt::XS))
+                        .label_sm()
+                        .text_color(colors.on_variant)
+                        .child(if drafts.is_empty() {
+                            "No drafts"
+                        } else {
+                            "Recent Drafts"
+                        }),
+                );
+            for (index, draft) in drafts.into_iter().take(3).enumerate() {
+                let active = Some(&draft.path) == selected.as_ref();
+                let path = draft.path;
+                let root = root.clone();
+                menu = menu.child(
+                    div()
+                        .id(("draft", index))
+                        .debug_selector(move || format!("draft-{index}").into())
+                        .role(Role::Button)
+                        .flex()
+                        .flex_col()
+                        .p(px(pt::SM))
+                        .rounded(px(radius::DEFAULT))
+                        .when(active, |row| row.bg(colors.container))
+                        .hover(|style| style.bg(colors.container))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            root.update(cx, |root, cx| root.open_file(path.clone(), window, cx));
+                            this.drafts_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .label_lg()
+                                .text_color(colors.on_surface)
+                                .truncate()
+                                .child(draft.title),
+                        )
+                        .child(
+                            div()
+                                .label_sm()
+                                .text_color(colors.on_variant)
+                                .truncate()
+                                .child(draft.rel),
+                        ),
+                );
+            }
+            switcher = switcher.child(deferred(menu).with_priority(1));
+        }
+        switcher
+    }
 }
 
 impl Render for TopBar {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (project, theme, status, live) = match self.root.clone() {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::for_window(window);
+        let (project, theme, status, live, sidebar_visible, drawer_open) = match self.root.clone() {
             Some(root) => root.read_with(cx, |root, cx| {
                 (
                     root.project_name(),
                     root.theme_name(),
                     root.status_text(cx),
                     root.server_running(),
+                    root.sidebar_visible(),
+                    root.drawer_open(),
                 )
             }),
             None => (
@@ -63,18 +187,33 @@ impl Render for TopBar {
                 String::new(),
                 "—".to_string(),
                 false,
+                false,
+                false,
             ),
         };
 
+        let preview_color = if live {
+            colors.on_surface
+        } else {
+            colors.on_variant
+        };
+        let settings_color = if drawer_open {
+            colors.on_surface
+        } else {
+            colors.on_variant
+        };
+
+        let minimal = !sidebar_visible && !live;
         div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .w_full()
+            .flex_shrink_0()
             .px(px(pt::XL))
             .py(px(pt::LG))
-            .bg(color::surface())
+            .bg(colors.surface)
             .child(
                 div()
                     .flex()
@@ -86,67 +225,58 @@ impl Render for TopBar {
                             .id("sidebar-toggle")
                             .role(Role::Button)
                             .aria_label("Toggle sidebar")
+                            .aria_expanded(sidebar_visible)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(36.0))
+                            .size(px(if minimal { 24.0 } else { 36.0 }))
                             .rounded(px(radius::FULL))
-                            .text_color(color::on_variant())
                             .cursor_pointer()
+                            .hover(|style| style.bg(colors.container))
                             .on_click(cx.listener(Self::toggle_sidebar))
-                            .child(icons::panel(color::on_variant()).w(px(20.)).h(px(20.))),
+                            .child(if minimal {
+                                icons::logo(colors.on_surface).size(px(24.0))
+                            } else {
+                                icons::panel(colors.on_variant).size(px(20.0))
+                            }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(pt::SM))
-                            .rounded(px(radius::FULL))
-                            .bg(color::drawer())
-                            .border_1()
-                            .border_color(color::outline_variant())
-                            .px(px(pt::MD))
-                            .py(px(pt::XS))
-                            .child(
-                                div().size(px(8.0)).rounded(px(radius::FULL)).bg(if live {
-                                    color::live()
+                    .when(minimal, |bar| bar.child(self.drafts_switcher(cx, colors)))
+                    .when(!minimal, |bar| {
+                        bar.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(pt::SM))
+                                .rounded(px(radius::FULL))
+                                .bg(colors.drawer)
+                                .border_1()
+                                .border_color(colors.outline_variant)
+                                .px(px(pt::MD))
+                                .py(px(pt::XS))
+                                .child(div().size(px(8.0)).rounded(px(radius::FULL)).bg(if live {
+                                    colors.live
                                 } else {
-                                    color::on_variant()
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(r#type::LABEL_SM))
-                                    .text_color(color::on_surface())
-                                    .child(project),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(r#type::LABEL_SM))
-                                    .text_color(color::on_variant())
-                                    .child("•"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(r#type::LABEL_SM))
-                                    .text_color(color::on_variant())
-                                    .child(theme),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(r#type::LABEL_SM))
-                            .text_color(color::on_variant())
-                            .child(status),
-                    ),
+                                    colors.on_variant
+                                }))
+                                .child(
+                                    div()
+                                        .label_sm()
+                                        .text_color(colors.on_surface)
+                                        .child(project),
+                                )
+                                .child(div().label_sm().text_color(colors.on_variant).child("•"))
+                                .child(div().label_sm().text_color(colors.on_variant).child(theme)),
+                        )
+                    })
+                    .child(div().label_sm().text_color(colors.on_variant).child(status)),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(pt::SM))
+                    .gap(px(if minimal { pt::MD } else { pt::SM }))
                     .child(
                         div()
                             .id("preview-toggle")
@@ -157,51 +287,43 @@ impl Render for TopBar {
                             .justify_center()
                             .size(px(36.0))
                             .rounded(px(radius::FULL))
-                            .bg(if live {
-                                color::container()
-                            } else {
-                                color::surface()
-                            })
-                            .text_color(if live {
-                                color::on_surface()
-                            } else {
-                                color::on_variant()
-                            })
+                            .when(live, |button| button.bg(colors.container))
                             .cursor_pointer()
+                            .hover(|style| style.bg(colors.container))
                             .on_click(cx.listener(Self::toggle_preview))
-                            .child(icons::eye(if live {
-                                color::on_surface()
-                            } else {
-                                color::on_variant()
-                            }).w(px(20.)).h(px(20.))),
+                            .child(icons::eye(preview_color).w(px(20.)).h(px(20.))),
                     )
                     .child(
                         div()
                             .id("settings-toggle")
                             .role(Role::Button)
-                            .aria_label("Open post settings")
+                            .aria_label("Toggle post settings")
+                            .aria_expanded(drawer_open)
                             .flex()
                             .items_center()
                             .justify_center()
                             .size(px(36.0))
                             .rounded(px(radius::FULL))
-                            .text_color(color::on_variant())
+                            .when(drawer_open, |button| button.bg(colors.container))
                             .cursor_pointer()
+                            .hover(|style| style.bg(colors.container))
                             .on_click(cx.listener(Self::toggle_drawer))
-                            .child(icons::sliders(color::on_variant()).w(px(20.)).h(px(20.))),
+                            .child(icons::sliders(settings_color).w(px(20.)).h(px(20.))),
                     )
                     .child(
                         div()
                             .id("publish-btn")
                             .role(Role::Button)
                             .aria_label("Publish post")
+                            .ml(px(pt::XS))
                             .rounded(px(radius::FULL))
-                            .bg(color::primary())
+                            .bg(colors.primary)
                             .px(px(pt::LG))
                             .py(px(pt::SM))
-                            .text_size(px(r#type::LABEL_SIZE))
-                            .text_color(color::on_primary())
+                            .label_lg()
+                            .text_color(colors.on_primary)
                             .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
                             .on_click(cx.listener(Self::publish))
                             .child("Publish"),
                     ),
