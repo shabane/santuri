@@ -5,7 +5,8 @@
 //! `content/` directory. The theme name is read from the config (`theme`
 //! key); when it cannot be determined we report `"Default"`.
 
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 /// A detected Hugo site.
 #[derive(Clone, Debug)]
@@ -64,11 +65,7 @@ fn extract_theme(config_path: &Path, text: &str) -> String {
             .and_then(|t| t.get("theme").and_then(|v| v.as_str()).map(str::to_owned)),
         "yaml" | "yml" | "json" => serde_yaml::from_str::<serde_yaml::Value>(text)
             .ok()
-            .and_then(|v| {
-                v.get("theme")
-                    .and_then(|t| t.as_str())
-                    .map(str::to_owned)
-            }),
+            .and_then(|v| v.get("theme").and_then(|t| t.as_str()).map(str::to_owned)),
         _ => None,
     };
     structured
@@ -103,43 +100,44 @@ fn scan_theme_line(text: &str) -> Option<String> {
 pub struct FileEntry {
     pub path: PathBuf,
     /// Path relative to `content/`, e.g. `posts/my-post.md`.
-    pub rel: String,
+    pub rel: PathBuf,
     /// Display title: front-matter `title` or the file stem.
     pub title: String,
     pub draft: bool,
 }
 
-/// Recursively list `content/**/*.md`, sorted by relative path.
+/// List Markdown files and directories under the project's content root.
 /// Draft status comes from front matter (`draft = true`); files that fail
 /// to parse are listed as non-draft with the file stem as title.
-pub fn scan_content(project: &HugoProject) -> Vec<FileEntry> {
-    let mut out = Vec::new();
+pub fn scan_content(project: &HugoProject) -> (Vec<FileEntry>, Vec<PathBuf>) {
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
     for entry in walkdir::WalkDir::new(&project.content_dir)
+        .min_depth(1)
         .sort_by_file_name()
         .into_iter()
         .filter_map(Result::ok)
     {
-        if !entry.file_type().is_file() {
+        let kind = entry.file_type();
+        let path = entry.into_path();
+        let Ok(rel) = path.strip_prefix(&project.content_dir) else {
             continue;
+        };
+        let rel = rel.to_path_buf();
+        if kind.is_dir() {
+            folders.push(rel);
+        } else if kind.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+            let (title, draft) = read_title_and_draft(&path);
+            files.push(FileEntry {
+                path,
+                rel,
+                title,
+                draft,
+            });
         }
-        let path = entry.path().to_path_buf();
-        if path.extension().and_then(|s| s.to_str()) != Some("md") {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&project.content_dir)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| path.to_string_lossy().to_string());
-        let (title, draft) = read_title_and_draft(&path);
-        out.push(FileEntry {
-            path,
-            rel,
-            title,
-            draft,
-        });
     }
-    out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    out
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    (files, folders)
 }
 
 fn read_title_and_draft(path: &Path) -> (String, bool) {
@@ -162,22 +160,27 @@ fn read_title_and_draft(path: &Path) -> (String, bool) {
     (title, draft)
 }
 
-/// Path for a new post: `content/posts/<slug>.md`, de-duplicated with `-2`,
-/// `-3`, … Uses the `posts` section like the Stitch tree.
-pub fn new_post_path(project: &HugoProject, slug: &str) -> PathBuf {
-    let dir = project.content_dir.join("posts");
-    let _ = std::fs::create_dir_all(&dir);
-    let mut n = 0;
-    loop {
-        let name = if n == 0 {
-            format!("{slug}.md")
-        } else {
-            format!("{slug}-{n}.md")
-        };
-        let p = dir.join(&name);
-        if !p.exists() {
-            return p;
+impl HugoProject {
+    pub fn path_for_new_entry(&self, folder: &Path, name: &str) -> io::Result<PathBuf> {
+        let mut parts = Path::new(name).components();
+        if !matches!(parts.next(), Some(Component::Normal(_)))
+            || parts.next().is_some()
+            || name.contains(['/', '\\'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a single file or folder name.",
+            ));
         }
-        n += 1;
+        let directory = self.content_dir.join(folder);
+        let destination = directory.canonicalize()?;
+        if !destination.starts_with(self.content_dir.canonicalize()?) || !destination.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a folder inside the content directory.",
+            ));
+        }
+        Ok(directory.join(name))
     }
 }

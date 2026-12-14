@@ -16,5 +16,5 @@ pub use document::OpenDoc;
 pub use frontmatter::Frontmatter;
 #[allow(unused_imports)]
 pub use frontmatter::FmFormat;
-pub use project::{FileEntry, HugoProject, detect_project, new_post_path, scan_content};
+pub use project::{FileEntry, HugoProject, detect_project, scan_content};
 pub use server::{HugoServer, open_browser};

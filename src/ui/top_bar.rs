@@ -244,7 +244,7 @@ impl TopBar {
                                 .label_sm()
                                 .text_color(colors.on_variant)
                                 .truncate()
-                                .child(draft.rel),
+                                .child(draft.rel.display().to_string()),
                         ),
                 );
             }

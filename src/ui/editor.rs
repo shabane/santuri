@@ -2550,7 +2550,7 @@ impl Render for Editor {
                         .text_size(px(r#type::BODY_SIZE))
                         .text_color(colors.on_variant)
                         .child(if has_site {
-                            "Select a post from the sidebar or create a new post."
+                            "Select a file, or right-click a folder in the sidebar to create one."
                         } else {
                             "Open a Hugo project to start writing."
                         }),

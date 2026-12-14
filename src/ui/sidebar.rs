@@ -1,24 +1,18 @@
-//! Collapsible Left Sidebar — Phase 2: dynamic `content/` tree.
-//! Stitch: `docs/pre designed UI/hugo_editor_with_content_tree/code.html`
-//! lines 130-216: `w-[220px] bg #171717 border-r #2A2A2A`, Drafts row,
-//! `content/` mono label, folder groups, active row `bg #2A2A2A`,
-//! `+ New Post` footer button.
-//!
-//! Clicks flow to `Root` (`open_file`, `toggle_drafts`, `new_post`); the
-//! sidebar itself stays a thin projection of `Root` state.
+//! Collapsible content tree with folder actions.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, IntoElement, Role, Stateful, Window, div,
-    prelude::*, px,
+    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role, Stateful, Window, anchored,
+    deferred, div, prelude::*, px,
 };
 
-use crate::Root;
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
-use crate::ui::icons;
+use crate::ui::{icons, text_field::TextField};
+use crate::{NewEntryKind, Root};
 
 /// One node of the `content/` tree. Dirs keep the path relative to
 /// `content/` so collapsing state can be keyed by path.
@@ -26,66 +20,73 @@ use crate::ui::icons;
 enum Node {
     Dir {
         name: String,
-        rel: String,
+        rel: PathBuf,
         children: Vec<Node>,
     },
     File(crate::hugo::FileEntry),
 }
 
-/// Fold the flat, sorted file list into nested directory nodes. A file at
-/// `post/blade-runner/index.md` becomes `post/ → blade-runner/ → index.md`.
-fn build_tree(files: &[crate::hugo::FileEntry]) -> Vec<Node> {
-    fn insert(nodes: &mut Vec<Node>, parts: &[&str], rel: &str, entry: &crate::hugo::FileEntry) {
-        let Some((name, rest)) = parts.split_first() else {
-            return;
-        };
-        if rest.is_empty() {
-            nodes.push(Node::File(entry.clone()));
-            return;
-        }
-        let child_rel = if rel.is_empty() {
-            (*name).to_string()
-        } else {
-            format!("{rel}/{name}")
-        };
-        let idx = match nodes
-            .iter()
-            .position(|n| matches!(n, Node::Dir { rel: r, .. } if *r == child_rel))
-        {
-            Some(i) => i,
-            None => {
-                nodes.push(Node::Dir {
-                    name: (*name).to_string(),
-                    rel: child_rel.clone(),
-                    children: Vec::new(),
+fn build_tree(files: &[crate::hugo::FileEntry], folders: &[PathBuf]) -> Vec<Node> {
+    fn directory_nodes<'a>(mut nodes: &'a mut Vec<Node>, directory: &Path) -> &'a mut Vec<Node> {
+        let mut path = PathBuf::new();
+        for part in directory.iter() {
+            path.push(part);
+            let index = nodes
+                .iter()
+                .position(|node| matches!(node, Node::Dir { rel, .. } if rel == &path))
+                .unwrap_or_else(|| {
+                    nodes.push(Node::Dir {
+                        name: part.to_string_lossy().into_owned(),
+                        rel: path.clone(),
+                        children: Vec::new(),
+                    });
+                    nodes.len() - 1
                 });
-                nodes.len() - 1
-            }
-        };
-        if let Node::Dir { children, .. } = &mut nodes[idx] {
-            insert(children, rest, &child_rel, entry);
+            let Node::Dir { children, .. } = &mut nodes[index] else {
+                unreachable!("directory row was created above");
+            };
+            nodes = children;
         }
+        nodes
     }
+
     let mut tree = Vec::new();
-    for f in files {
-        let parts: Vec<&str> = f.rel.split('/').filter(|s| !s.is_empty()).collect();
-        insert(&mut tree, &parts, "", f);
+    for folder in folders {
+        directory_nodes(&mut tree, folder);
+    }
+    for file in files {
+        let parent = file.rel.parent().unwrap_or_else(|| Path::new(""));
+        directory_nodes(&mut tree, parent).push(Node::File(file.clone()));
     }
     tree
 }
 
-/// Flip one dir between open and closed.
-fn toggle_expanded(expanded: &mut BTreeSet<String>, rel: &str) {
+fn toggle_expanded(expanded: &mut BTreeSet<PathBuf>, rel: &Path) {
     if !expanded.remove(rel) {
-        expanded.insert(rel.to_string());
+        expanded.insert(rel.to_path_buf());
     }
+}
+
+struct FolderPopup {
+    folder: PathBuf,
+    position: Point<Pixels>,
+    previous_focus: Option<FocusHandle>,
+    state: FolderPopupState,
+}
+
+enum FolderPopupState {
+    Menu(FocusHandle),
+    Name {
+        kind: NewEntryKind,
+        field: Entity<TextField>,
+        error: Option<String>,
+    },
 }
 
 pub struct Sidebar {
     root: Option<Entity<Root>>,
-    /// Dirs (relative to `content/`) the user opened. Folders start
-    /// collapsed; only what is in here is expanded.
-    expanded: BTreeSet<String>,
+    expanded: BTreeSet<PathBuf>,
+    popup: Option<FolderPopup>,
 }
 
 impl Sidebar {
@@ -93,6 +94,7 @@ impl Sidebar {
         Self {
             root: None,
             expanded: BTreeSet::new(),
+            popup: None,
         }
     }
 
@@ -102,6 +104,7 @@ impl Sidebar {
 
     pub(crate) fn clear_expanded_folders(&mut self) {
         self.expanded.clear();
+        self.popup = None;
     }
 
     fn select_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -118,13 +121,204 @@ impl Sidebar {
         }
     }
 
-    fn new_post(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(root) = self.root.clone() {
-            root.update(cx, |root, cx| root.new_post(window, cx));
+    fn open_folder_menu(
+        &mut self,
+        folder: PathBuf,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_focus = match self.popup.take() {
+            Some(popup) => popup.previous_focus,
+            None => window.focused(cx),
+        };
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        self.popup = Some(FolderPopup {
+            folder,
+            position: event.position,
+            previous_focus,
+            state: FolderPopupState::Menu(focus),
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn close_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(popup) = self.popup.take() {
+            if let Some(focus) = popup.previous_focus {
+                window.focus(&focus, cx);
+            }
+            cx.notify();
         }
     }
 
-    fn toggle_dir(&mut self, rel: &str, cx: &mut Context<Self>) {
+    fn prompt_for_name(&mut self, kind: NewEntryKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = &mut self.popup else { return };
+        let field = cx.new(|cx| TextField::new("new-content-name", false, cx));
+        window.focus(&field.read(cx).focus_handle(cx), cx);
+        popup.state = FolderPopupState::Name {
+            kind,
+            field,
+            error: None,
+        };
+        cx.notify();
+    }
+
+    fn submit_new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(FolderPopup {
+            folder,
+            state: FolderPopupState::Name { kind, field, error },
+            ..
+        }) = &mut self.popup
+        else {
+            return;
+        };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let name = field.read(cx).text().to_owned();
+        match root.update(cx, |root, cx| root.create_entry(folder, &name, *kind, cx)) {
+            Ok(()) => {
+                self.expanded.insert(folder.clone());
+                self.close_popup(window, cx);
+            }
+            Err(message) => {
+                *error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_folder_popup(
+        &self,
+        cx: &mut Context<Self>,
+        colors: Palette,
+    ) -> Option<impl IntoElement> {
+        let popup = self.popup.as_ref()?;
+        let frame = div()
+            .id("folder-popup")
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(pt::XS))
+            .rounded(px(radius::DEFAULT))
+            .border_1()
+            .border_color(colors.outline_variant)
+            .bg(colors.drawer)
+            .p(px(pt::SM))
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.close_popup(window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => this.close_popup(window, cx),
+                    "enter"
+                        if matches!(
+                            this.popup.as_ref().map(|popup| &popup.state),
+                            Some(FolderPopupState::Name { .. })
+                        ) =>
+                    {
+                        this.submit_new_entry(window, cx);
+                    }
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }));
+        let panel = match &popup.state {
+            FolderPopupState::Menu(focus) => {
+                let action =
+                    |id: &'static str, label: &'static str, kind, cx: &mut Context<Self>| {
+                        div()
+                            .id(id)
+                            .debug_selector(move || id.into())
+                            .role(Role::Button)
+                            .rounded(px(radius::SM))
+                            .px(px(pt::SM))
+                            .py(px(pt::XS))
+                            .label_lg()
+                            .text_color(colors.on_surface)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.container))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.prompt_for_name(kind, window, cx);
+                            }))
+                            .child(label)
+                    };
+                frame
+                    .w(px(192.0))
+                    .track_focus(focus)
+                    .child(action(
+                        "new-file-here",
+                        "New Markdown File…",
+                        NewEntryKind::File,
+                        cx,
+                    ))
+                    .child(action(
+                        "new-folder-here",
+                        "New Folder…",
+                        NewEntryKind::Folder,
+                        cx,
+                    ))
+            }
+            FolderPopupState::Name { kind, field, error } => frame
+                .w(px(256.0))
+                .child(div().title_md().child(match kind {
+                    NewEntryKind::File => "New Markdown File",
+                    NewEntryKind::Folder => "New Folder",
+                }))
+                .child(
+                    div()
+                        .mono_sm()
+                        .text_color(colors.on_variant)
+                        .truncate()
+                        .child(
+                            Path::new("content")
+                                .join(&popup.folder)
+                                .display()
+                                .to_string(),
+                        ),
+                )
+                .child(field.clone())
+                .children(error.as_ref().map(|message| {
+                    div()
+                        .id("new-entry-error")
+                        .role(Role::Alert)
+                        .label_sm()
+                        .text_color(colors.on_surface)
+                        .child(message.clone())
+                }))
+                .child(
+                    div()
+                        .id("create-content-entry")
+                        .role(Role::Button)
+                        .self_end()
+                        .rounded(px(radius::SM))
+                        .px(px(pt::MD))
+                        .py(px(pt::XS))
+                        .label_lg()
+                        .bg(colors.primary)
+                        .text_color(colors.on_primary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.submit_new_entry(window, cx);
+                        }))
+                        .child("Create"),
+                ),
+        };
+        Some(
+            deferred(
+                anchored()
+                    .position(popup.position)
+                    .snap_to_window()
+                    .child(panel),
+            )
+            .with_priority(2),
+        )
+    }
+
+    fn toggle_dir(&mut self, rel: &Path, cx: &mut Context<Self>) {
         toggle_expanded(&mut self.expanded, rel);
         cx.notify();
     }
@@ -137,18 +331,28 @@ impl Sidebar {
     fn dir_row(
         &self,
         name: &str,
-        rel: &str,
+        rel: &Path,
         open: bool,
         depth: usize,
         cx: &mut Context<Self>,
         colors: Palette,
     ) -> Stateful<Div> {
-        let path = rel.to_string();
+        let path = rel.to_path_buf();
+        let popup_path = path.clone();
+        let label = rel.to_string_lossy().replace(MAIN_SEPARATOR, "/");
+        let id = format!("dir-{label}");
         div()
-            .id(format!("dir-{rel}"))
+            .id(id.clone())
+            .debug_selector(move || id.clone().into())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event, window, cx| {
+                    this.open_folder_menu(popup_path.clone(), event, window, cx);
+                }),
+            )
             .role(Role::Button)
             .aria_label(format!(
-                "{} {rel}",
+                "{} {label}",
                 if open { "Collapse" } else { "Expand" }
             ))
             .aria_expanded(open)
@@ -241,7 +445,7 @@ impl Sidebar {
             (colors.sidebar, colors.on_variant)
         };
         div()
-            .id(format!("file-{}", entry.rel))
+            .id(format!("file-{}", entry.rel.display()))
             .role(Role::Button)
             .aria_label(entry.title.clone())
             .flex()
@@ -283,10 +487,11 @@ impl Render for Sidebar {
         let Some(root) = self.root.clone() else {
             return div();
         };
-        let (files, drafts_only, selected, draft_count, has_site) =
+        let (files, folders, drafts_only, selected, draft_count, has_site) =
             root.read_with(cx, |root, _| {
                 (
                     root.visible_files(),
+                    root.folders.clone(),
                     root.drafts_only,
                     root.selected.clone(),
                     root.files.iter().filter(|f| f.draft).count(),
@@ -298,7 +503,7 @@ impl Render for Sidebar {
         // open paths live in `self.expanded`. Rows are built depth-first
         // with explicit recursion so `cx` stays callable from each
         // listener.
-        let tree = build_tree(&files);
+        let tree = build_tree(&files, &folders);
         let rows = self.node_views(&tree, 0, selected.as_ref(), cx, colors);
 
         div()
@@ -373,17 +578,6 @@ impl Render for Sidebar {
                             .label_sm()
                             .text_color(colors.on_variant)
                             .child("No Hugo project open.")
-                    } else if files.is_empty() {
-                        div()
-                            .id("sidebar-empty")
-                            .px(px(pt::SM))
-                            .label_sm()
-                            .text_color(colors.on_variant)
-                            .child(if drafts_only {
-                                "No drafts."
-                            } else {
-                                "content/ has no .md files."
-                            })
                     } else {
                         div()
                             .id("sidebar-tree")
@@ -395,6 +589,19 @@ impl Render for Sidebar {
                             .gap(px(pt::XS))
                             .child(
                                 div()
+                                    .id("content-root")
+                                    .debug_selector(|| "content-root".into())
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, event, window, cx| {
+                                            this.open_folder_menu(
+                                                PathBuf::new(),
+                                                event,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     .px(px(pt::SM))
                                     .mb(px(pt::MD - pt::XS))
                                     .mono_sm()
@@ -404,41 +611,7 @@ impl Render for Sidebar {
                             .children(rows)
                     }),
             )
-            .child(
-                // "+ New Post" — creates content/posts/<slug>.md from archetype.
-                div()
-                    .pt(px(pt::MD))
-                    .border_t_1()
-                    .border_color(colors.outline_variant)
-                    .child(
-                        div()
-                            .id("new-post")
-                            .role(Role::Button)
-                            .aria_label("Create new post")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(pt::XS))
-                            .rounded(px(radius::DEFAULT))
-                            .border_1()
-                            .border_color(colors.outline_variant)
-                            .px(px(pt::SM))
-                            .py(px(pt::XS))
-                            .label_lg()
-                            .text_color(colors.on_variant)
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(colors.container)
-                                    .border_color(colors.outline)
-                                    .text_color(colors.on_surface)
-                            })
-                            .on_click(cx.listener(Self::new_post))
-                            .child(icons::plus(colors.on_variant).w(px(16.0)).h(px(16.0)))
-                            .child("New Post"),
-                    ),
-            )
+            .children(self.render_folder_popup(cx, colors))
     }
 }
 
@@ -451,7 +624,7 @@ mod tests {
         let stem = rel.rsplit('/').next().unwrap_or(rel);
         FileEntry {
             path: PathBuf::from(format!("/site/content/{rel}")),
-            rel: rel.to_string(),
+            rel: PathBuf::from(rel),
             title: stem.trim_end_matches(".md").to_string(),
             draft: false,
         }
@@ -485,7 +658,7 @@ mod tests {
             entry("root.md"),
         ];
         assert_eq!(
-            outline(&build_tree(&files)),
+            outline(&build_tree(&files, &[])),
             vec![
                 "page/",
                 "  about/",
@@ -508,7 +681,7 @@ mod tests {
             entry("gallery/solar-opposites/c.md"),
         ];
         assert_eq!(
-            outline(&build_tree(&files)),
+            outline(&build_tree(&files, &[])),
             vec![
                 "gallery/",
                 "  rick-and-morty/",
@@ -523,7 +696,7 @@ mod tests {
     #[test]
     fn flat_content_stays_flat() {
         let files = vec![entry("a.md"), entry("b.md")];
-        assert_eq!(outline(&build_tree(&files)), vec!["a", "b"]);
+        assert_eq!(outline(&build_tree(&files, &[])), vec!["a", "b"]);
     }
 }
 
@@ -539,9 +712,9 @@ mod collapse_tests {
     #[test]
     fn toggle_expands_then_collapses() {
         let mut expanded = BTreeSet::new();
-        toggle_expanded(&mut expanded, "page");
-        assert!(expanded.contains("page"));
-        toggle_expanded(&mut expanded, "page");
-        assert!(!expanded.contains("page"));
+        toggle_expanded(&mut expanded, Path::new("page"));
+        assert!(expanded.contains(Path::new("page")));
+        toggle_expanded(&mut expanded, Path::new("page"));
+        assert!(!expanded.contains(Path::new("page")));
     }
 }

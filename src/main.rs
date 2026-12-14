@@ -50,6 +50,7 @@ actions!(
 pub struct Root {
     site: Option<HugoProject>,
     files: Vec<FileEntry>,
+    folders: Vec<PathBuf>,
     drafts_only: bool,
     selected: Option<PathBuf>,
     sidebar_visible: bool,
@@ -63,6 +64,12 @@ pub struct Root {
     pending_preview_cleanup: Vec<mpsc::Receiver<()>>,
     project_picker: Option<Task<()>>,
     content_watch: Option<(RecommendedWatcher, Task<()>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewEntryKind {
+    File,
+    Folder,
 }
 
 struct Preview {
@@ -87,15 +94,16 @@ pub struct Notice {
 impl Root {
     fn new(
         site: Option<HugoProject>,
-        files: Vec<FileEntry>,
         top_bar: Entity<TopBar>,
         sidebar: Entity<Sidebar>,
         editor: Entity<Editor>,
         drawer: Entity<SettingsDrawer>,
     ) -> Self {
+        let (files, folders) = site.as_ref().map(scan_content).unwrap_or_default();
         Self {
             site,
             files,
+            folders,
             drafts_only: false,
             selected: None,
             sidebar_visible: true,
@@ -496,25 +504,25 @@ impl Root {
 
     fn refresh_files(&mut self) {
         if let Some(site) = &self.site {
-            self.files = scan_content(site);
+            (self.files, self.folders) = scan_content(site);
         }
     }
 
+    fn save_pending(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.editor.read(cx).is_dirty() {
+            self.editor.update(cx, Editor::save_now)?;
+            self.refresh_files();
+            cx.notify();
+        }
+        Ok(())
+    }
+
     fn flush_pending_save(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.editor.read(cx).is_dirty() {
-            return true;
+        if let Err(message) = self.save_pending(cx) {
+            self.add_notice(message, cx);
+            return false;
         }
-        match self.editor.update(cx, Editor::save_now) {
-            Ok(()) => {
-                self.refresh_files();
-                cx.notify();
-                true
-            }
-            Err(message) => {
-                self.add_notice(message, cx);
-                false
-            }
-        }
+        true
     }
 
     /// Open a file: load front matter + body into the editor.
@@ -560,27 +568,41 @@ impl Root {
         }
     }
 
-    /// "+ New Post": scaffold `content/posts/untitled.md` from the
-    /// archetype template and open it.
-    pub fn new_post(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(site) = self.site.clone() else {
-            return;
-        };
-        if !self.flush_pending_save(cx) {
-            return;
-        }
-        let path = hugo::new_post_path(&site, "untitled");
-        let title = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Untitled".to_string());
-        let mut doc = OpenDoc::blank(&path, &site.root, &title);
-        if let Err(err) = doc.save() {
-            self.add_notice(format!("Could not create {}: {err}", path.display()), cx);
-            return;
+    fn create_entry(
+        &mut self,
+        folder: &Path,
+        name: &str,
+        kind: NewEntryKind,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let site = self.site.as_ref().ok_or("Open a Hugo project first.")?;
+        let site_root = site.root.clone();
+        let name = name.trim();
+        let mut path = site
+            .path_for_new_entry(folder, name)
+            .map_err(|error| error.to_string())?;
+        let create_error = |error| format!("Could not create {name}: {error}");
+        match kind {
+            NewEntryKind::Folder => std::fs::create_dir(&path).map_err(create_error)?,
+            NewEntryKind::File => {
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+                {
+                    path.set_extension("md");
+                } else {
+                    path.set_file_name(format!("{name}.md"));
+                }
+                self.save_pending(cx)?;
+                let title = path.file_stem().unwrap_or_default().to_string_lossy();
+                let mut doc = OpenDoc::blank(&path, &site_root, &title);
+                doc.save().map_err(create_error)?;
+                self.set_document(doc, cx);
+            }
         }
         self.refresh_files();
-        self.set_document(doc, cx);
+        cx.notify();
+        Ok(())
     }
 }
 
@@ -663,11 +685,6 @@ fn main() {
         start
     };
     let site = detect_project(&start);
-    let files = site
-        .as_ref()
-        .map(scan_content)
-        .unwrap_or_default();
-    let first = files.first().map(|f| f.path.clone());
 
     let platform = gpui_platform::current_platform(false);
     let italic = ui::italic::ItalicGlyphs::new(platform.text_system());
@@ -678,9 +695,7 @@ fn main() {
         if let Err(err) = theme::register_fonts(cx) {
             eprintln!("Could not register editor fonts: {err}");
         }
-        let files = files.clone();
         let site = site.clone();
-        let first = first.clone();
         bind_shortcuts(cx);
         cx.open_window(
             WindowOptions {
@@ -699,17 +714,18 @@ fn main() {
                 let root = cx.new(|_| {
                     Root::new(
                         site,
-                        files,
                         top_bar.clone(),
                         sidebar.clone(),
                         editor.clone(),
                         drawer,
                     )
                 });
-                root.update(cx, |root, cx| root.after_build(window, cx));
-                if let Some(path) = first {
-                    root.update(cx, |root, cx| root.open_file(path, window, cx));
-                }
+                root.update(cx, |root, cx| {
+                    root.after_build(window, cx);
+                    if let Some(file) = root.files.first() {
+                        root.load_document(file.path.clone(), cx);
+                    }
+                });
                 let sidebar_keys = root.clone();
                 cx.on_action(move |_: &ToggleSidebar, cx: &mut App| {
                     sidebar_keys.update(cx, |root, cx| root.toggle_sidebar(cx));
@@ -754,7 +770,7 @@ mod tests {
                 let sidebar = cx.new(|_| Sidebar::new());
                 let top_bar = cx.new(|_| TopBar::new());
                 let drawer = cx.new(|_| SettingsDrawer::new());
-                let mut root = Root::new(None, vec![], top_bar, sidebar, editor, drawer);
+                let mut root = Root::new(None, top_bar, sidebar, editor, drawer);
                 root.after_build(window, cx);
                 root.open_file(first, window, cx);
                 root
@@ -995,7 +1011,77 @@ mod tests {
     }
 
     #[gpui::test]
-    fn new_post_waits_until_the_current_edit_can_be_saved(cx: &mut TestAppContext) {
+    fn folder_context_menu_creates_a_directory_then_opens_a_file_inside_it(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("sidebar-folder-create");
+        fs::create_dir(fixture.dir.join("content/gallery")).unwrap();
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+        });
+        view.run_until_parked();
+
+        for (row, command, name) in [
+            ("dir-gallery", "new-folder-here", "reviews"),
+            ("dir-gallery/reviews", "new-file-here", "a-review"),
+        ] {
+            click_folder_command(&mut view, row, command);
+            view.simulate_input(name);
+            view.simulate_keystrokes("enter");
+            view.run_until_parked();
+        }
+
+        let path = fixture.dir.join("content/gallery/reviews/a-review.md");
+        let doc = OpenDoc::load(&path).unwrap();
+        assert_eq!(doc.fm.get_bool("draft"), Some(true));
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&path));
+        });
+    }
+
+    fn click_folder_command(
+        view: &mut VisualTestContext,
+        folder: &'static str,
+        command: &'static str,
+    ) {
+        let row = view.debug_bounds(folder).expect("folder in the content tree");
+        let center = row.center();
+        let right = gpui::MouseButton::Right;
+        let modifiers = gpui::Modifiers::none();
+        view.simulate_mouse_down(center, right, modifiers);
+        view.simulate_mouse_up(center, right, modifiers);
+        let item = view.debug_bounds(command).expect("folder context menu command");
+        view.simulate_click(item.center(), gpui::Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn empty_project_can_create_a_file_from_the_content_root(cx: &mut TestAppContext) {
+        let current = PostFixture::new("before-empty-content");
+        let empty = PostFixture::new("empty-content");
+        fs::remove_dir_all(empty.dir.join("content/posts")).unwrap();
+        let window = current.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&empty.dir, cx));
+        });
+        view.run_until_parked();
+
+        click_folder_command(&mut view, "content-root", "new-file-here");
+        view.simulate_input("discarded");
+        view.simulate_keystrokes("escape");
+        assert!(!empty.dir.join("content/discarded.md").exists());
+        click_folder_command(&mut view, "content-root", "new-file-here");
+        view.simulate_input("welcome");
+        view.simulate_keystrokes("enter");
+        assert!(empty.dir.join("content/welcome.md").is_file());
+        assert!(!empty.dir.join("content/posts").exists());
+    }
+
+    #[gpui::test]
+    fn new_file_waits_until_the_current_edit_can_be_saved(cx: &mut TestAppContext) {
         let fixture = PostFixture::new("new-after-unsavable-post");
         let window = fixture.open(cx);
         let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -1006,18 +1092,26 @@ mod tests {
             let root = window.root::<Root>().flatten().unwrap();
             root.update(cx, |root, cx| {
                 root.site = Some(fixture.site());
-                root.new_post(window, cx);
+                let error = root
+                    .create_entry(Path::new("posts"), "new-draft", NewEntryKind::File, cx)
+                    .unwrap_err();
+                assert!(error.starts_with("Could not save"));
             });
+            let root = root.read(cx);
+            assert_eq!(root.selected.as_ref(), Some(&fixture.first));
+            assert!(root.editor.read(cx).is_dirty());
         });
 
-        let draft_path = fixture.dir.join("content/posts/untitled.md");
+        let draft_path = fixture.dir.join("content/posts/new-draft.md");
         assert!(!draft_path.exists());
-        assert_pending_post_is_open(&mut cx, &fixture.first);
 
         fixture.restore_original_file();
         cx.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
-            root.update(cx, |root, cx| root.new_post(window, cx));
+            root.update(cx, |root, cx| {
+                root.create_entry(Path::new("posts"), "new-draft", NewEntryKind::File, cx)
+                    .unwrap();
+            });
             assert_eq!(root.read(cx).selected.as_ref(), Some(&draft_path));
         });
         assert_eq!(

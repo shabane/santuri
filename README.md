@@ -21,7 +21,7 @@ cargo run -- /path/to/your/hugo-site
 
 Then:
 
-1. Pick a post in the left sidebar (or press **+ New Post**).
+1. Pick a post in the sidebar, or right-click a folder (including `content/`) to create a Markdown file or subfolder there.
 2. Write — the document auto-saves ~500 ms after you stop typing (watch the Saved / Saving… indicator in the top bar).
 3. Click the sliders icon to edit front matter (slug, tags, draft, cover image, theme fields).
 4. Click the eye icon for Live Preview (runs `hugo server -D`, opens `http://localhost:1313` in your browser).
@@ -32,7 +32,7 @@ Useful shortcuts: `Ctrl/⌘+S` save now · `Ctrl/⌘+B` bold · `Ctrl/⌘+I` ita
 ## Features (mapped to `docs/todo.md`)
 
 - **Phase 1 — App shell:** GPUI window with dark theme palette and a slim top navigation bar (sidebar toggle, project/theme pill, auto-save status, preview + settings icons, Publish button).
-- **Phase 2 — Hugo core & sidebar:** detects `hugo.toml` / `config.*`, extracts the theme name, scans the `content/` tree; collapsible left sidebar with Drafts filter and **+ New Post**; YAML/TOML front-matter parse + serialize that preserves unknown fields.
+- **Phase 2 — Hugo core & sidebar:** detects `hugo.toml` / `config.*`, extracts the theme name, scans the `content/` tree; collapsible left sidebar with Drafts filter and folder actions for creating Markdown files and directories; YAML/TOML front-matter parse + serialize that preserves unknown fields.
 - **Phase 3 — Writing canvas & auto-save:** centered borderless Title + Markdown Body canvas with 500 ms debounced auto-save and Saved / Saving… status.
 - **Phase 4 — Floating toolbar & inserter:** selection-anchored formatting toolbar (bold, italic, link, headings, list, code, quote) and an empty-line `+` inserter for images (auto-copied into page bundles or `static/`), code blocks, and dividers.
 - **Phase 5 — Settings drawer:** slide-over drawer with cover-image picker, slug, meta description, tags/categories pills, draft toggle, plus auto-detected theme-specific fields.

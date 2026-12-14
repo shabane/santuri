@@ -63,7 +63,7 @@ impl OpenDoc {
         })
     }
 
-    /// Blank document for "+ New Post". Prefers `archetypes/default.md`
+    /// Draft for a newly created Markdown file. Prefers `archetypes/default.md`
     /// front matter when the site provides one (ADR-002).
     pub fn blank(path: &Path, site_root: &Path, title: &str) -> Self {
         let mut fm = archetype_fm(site_root).unwrap_or_else(Frontmatter::empty_toml);
