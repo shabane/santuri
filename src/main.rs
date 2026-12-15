@@ -42,6 +42,8 @@ actions!(
         ToggleSidebar,
         ToggleMarkdown,
         OpenProject,
+        FindInPost,
+        ReplaceInPost,
     ]
 );
 
@@ -52,6 +54,7 @@ pub struct Root {
     files: Vec<FileEntry>,
     folders: Vec<PathBuf>,
     drafts_only: bool,
+    quick_picker: Option<ui::quick_open::QuickPicker>,
     selected: Option<PathBuf>,
     sidebar_visible: bool,
     drawer_open: bool,
@@ -105,6 +108,7 @@ impl Root {
             files,
             folders,
             drafts_only: false,
+            quick_picker: None,
             selected: None,
             sidebar_visible: true,
             drawer_open: false,
@@ -610,11 +614,13 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme::color::Palette::for_window(window);
         div()
+            .relative()
             .flex()
             .size_full()
             .bg(colors.surface)
             .text_color(colors.on_surface)
             .on_action(cx.listener(|root, _: &OpenProject, _, cx| root.choose_project(cx)))
+            .on_action(cx.listener(Self::show_quick_picker))
             .children(self.sidebar_visible.then(|| self.sidebar.clone()))
             .child(
                 div()
@@ -632,6 +638,7 @@ impl Render for Root {
                     .child(self.editor.clone()),
             )
             .children(self.drawer_open.then(|| self.drawer.clone()))
+            .children(self.render_quick_picker(cx, colors))
     }
 }
 
@@ -646,6 +653,12 @@ fn bind_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-o", OpenProject, None),
         KeyBinding::new("ctrl-o", OpenProject, None),
+        KeyBinding::new("cmd-p", ui::quick_open::OpenQuickPicker, None),
+        KeyBinding::new("ctrl-p", ui::quick_open::OpenQuickPicker, None),
+        KeyBinding::new("cmd-f", FindInPost, None),
+        KeyBinding::new("ctrl-f", FindInPost, None),
+        KeyBinding::new("cmd-alt-f", ReplaceInPost, None),
+        KeyBinding::new("ctrl-h", ReplaceInPost, None),
         KeyBinding::new("cmd-s", SaveDoc, Some("Editor")),
         KeyBinding::new("ctrl-s", SaveDoc, Some("Editor")),
         KeyBinding::new("cmd-b", BoldSel, Some("Editor")),

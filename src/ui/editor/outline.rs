@@ -10,15 +10,27 @@ impl Editor {
         }
         let headings = markdown::headings(&self.lines);
         let current = if self.field == Field::Body {
-            headings.iter().rev().find(|heading| heading.line <= self.cursor.0).map(|heading| heading.line)
+            headings
+                .iter()
+                .rev()
+                .find(|heading| heading.line <= self.cursor.0)
+                .map(|heading| heading.line)
         } else {
             None
         };
         (headings, current)
     }
 
-    pub(crate) fn jump_to_heading(&mut self, heading_line: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(heading) = markdown::headings(&self.lines).into_iter().find(|heading| heading.line == heading_line) else {
+    pub(crate) fn jump_to_heading(
+        &mut self,
+        heading_line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(heading) = markdown::headings(&self.lines)
+            .into_iter()
+            .find(|heading| heading.line == heading_line)
+        else {
             return;
         };
         self.field = Field::Body;

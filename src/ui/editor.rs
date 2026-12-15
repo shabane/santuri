@@ -13,6 +13,8 @@
 //! anywhere jumps back to the title, `Tab` in the body inserts two spaces.
 
 use std::collections::HashMap;
+mod attachments;
+mod find;
 mod outline;
 
 use std::ops::Range;
@@ -158,6 +160,9 @@ pub struct Editor {
     /// Expanded (`×/img/code/…`) vs collapsed (`+`) block inserter (Phase 4).
     inserter_open: bool,
     link_prompt: Option<LinkPrompt>,
+    find_bar: Option<find::FindBar>,
+    image_prompt: Option<attachments::ImagePrompt>,
+    media_drop: Option<Pos>,
     /// Per-row hit-test geometry, stored by `BodyRow::paint` and read by
     /// the row mouse handlers (pattern from GPUI's `input` example).
     /// The `VisualRow` tiles the row left→right in paint order, so clicks
@@ -210,6 +215,9 @@ impl Editor {
             show_markdown: false,
             inserter_open: false,
             link_prompt: None,
+            find_bar: None,
+            image_prompt: None,
+            media_drop: None,
             row_geoms: HashMap::new(),
             dragging: false,
             content_rev: 0,
@@ -229,6 +237,9 @@ impl Editor {
     /// Load a document (called by `Root::open_file`).
     pub fn open(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
         self.link_prompt = None;
+        self.find_bar = None;
+        self.image_prompt = None;
+        self.media_drop = None;
         let mut lines: Vec<String> = doc.body.lines().map(str::to_string).collect();
         if doc.body.ends_with('\n')
             && lines.last().is_some_and(|line| {
@@ -1324,6 +1335,9 @@ impl Editor {
     }
 
     fn paste(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.import_clipboard_image(cx) {
+            return;
+        }
         let text = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
@@ -1605,55 +1619,11 @@ impl Editor {
         Some((stem, rel))
     }
 
-    /// Copy `src` into the post (Page Bundle dir, else `static/images/`) and
-    /// insert `![alt](rel)` as its own paragraph. The caret lands on a fresh
-    /// empty line below the picture so typing continues in text, not inside
-    /// the image Markdown (which is always rendered as the picture itself).
+    /// File-picker images share the insertion path with drops and pasted images.
     pub fn insert_image_file(&mut self, src: std::path::PathBuf, cx: &mut Context<Self>) {
-        if self.field != Field::Body {
-            return;
+        if self.field == Field::Body {
+            self.start_media_import(vec![super::media::ImportInput::File(src)], self.cursor, cx);
         }
-        self.checkpoint(OpKind::Structural);
-        let markdown = match self.copy_image_asset(src.clone(), cx) {
-            Some((stem, rel)) => format!("![{stem}]({rel})"),
-            None => {
-                let stem = src
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "image".to_string());
-                // Path we cannot copy (permissions, …) — still insert it
-                // absolute so nothing is silently lost.
-                format!("![{stem}]({})", src.to_string_lossy())
-            }
-        };
-        self.delete_selection();
-        // Insert as its own paragraph: split current line, put the picture
-        // on its own line, then a fresh empty line below with the caret.
-        let (l, c) = self.cursor;
-        if self.lines.get(l).is_some_and(|s| markdown::parse_image_block(s).is_some()) {
-            self.lines.insert(l + 1, markdown);
-            self.lines.insert(l + 2, String::new());
-            self.cursor = (l + 2, 0);
-        } else {
-            let (pre, post) = split_at(&self.lines[l], c);
-            let (pre, post) = (pre.to_string(), post.to_string());
-            if pre.trim().is_empty() && post.trim().is_empty() {
-                self.lines[l] = markdown;
-                self.lines.insert(l + 1, String::new());
-                self.cursor = (l + 1, 0);
-            } else {
-                self.lines[l] = pre;
-                self.lines.insert(l + 1, markdown);
-                self.lines.insert(l + 2, post.clone());
-                if post.trim().is_empty() {
-                    self.lines[l + 2] = String::new();
-                }
-                self.cursor = (l + 2, 0);
-            }
-        }
-        self.desired_col = 0;
-        self.anchor = None;
-        self.after_edit(cx);
     }
 
     // ---------- save ----------
@@ -2103,20 +2073,10 @@ impl Editor {
                 }),
             );
         // Resolve with the render App context (no Window needed).
-        let local = self
-            .path
-            .clone()
-            .and_then(|post| {
-                let site = self
-                    .root
-                    .clone()
-                    .and_then(|r| {
-                        r.read_with(cx, |root, _| root.site_ref().map(|s| s.root.clone()))
-                    })
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let p = markdown::resolve_image_path(&src, &post, &site)?;
-                p.is_file().then_some(p)
-            });
+        let local = self.path.as_deref().and_then(|post| {
+            let target = self.import_target(cx)?;
+            super::media::resolve_local_image(&src, post, &target)
+        });
         if let Some(path) = local {
             let resource = Resource::Path(std::sync::Arc::from(path.as_path()));
             frame = frame.child(
@@ -2150,6 +2110,11 @@ impl Editor {
                     .text_color(colors.on_variant)
                     .child(alt),
             );
+        }
+        if selected {
+            frame = frame.child(div().id(("edit-image-metadata", line)).role(gpui::Role::Button)
+                .text_size(px(r#type::LABEL_SM)).text_color(colors.on_variant).cursor_pointer().child("Edit Image")
+                .on_click(cx.listener(move |editor, _, window, cx| editor.show_image_prompt(line, window, cx))));
         }
         // Invisible input sink so typing/IME while the picture is selected
         // reaches the editor (which opens a paragraph below the picture).
@@ -2737,7 +2702,8 @@ impl Render for Editor {
         // chip appears just above the selected text instead of docked at
         // the top of the page. Image lines have no wrap rows (None).
         // Computed from this frame's caches, so it never goes stale.
-        let toolbar_target = self.link_prompt.is_none().then(|| self.toolbar_anchor()).flatten();
+        let toolbar_target = (self.link_prompt.is_none() && self.find_bar.is_none() && self.image_prompt.is_none())
+            .then(|| self.toolbar_anchor()).flatten();
 
         // Shape once per logical line for wrapping (paint re-shapes rows).
         let mut col = div()
@@ -2765,6 +2731,9 @@ impl Render for Editor {
                 .copied()
                 .unwrap_or(markdown::LineKind::Text);
             let editing = self.field == Field::Body && self.cursor.0 == idx;
+            if cx.has_active_drag() && self.media_drop.is_some_and(|(line, _)| line == idx) {
+                col = col.child(div().h(px(2.0)).w_full().bg(colors.primary));
+            }
             if !self.show_markdown && !editing && self.paragraph_separator(idx, Some(&kinds)) {
                 continue;
             }
@@ -2961,9 +2930,9 @@ impl Render for Editor {
             col = col.child(paragraph);
         }
 
-        div()
+        let canvas = div()
             .flex_1()
-            .h_full()
+            .min_h_0()
             .bg(colors.surface)
             .flex()
             .justify_center()
@@ -2979,8 +2948,10 @@ impl Render for Editor {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .track_focus(&self.focus)
+            .on_drag_move(cx.listener(Self::drag_paths))
+            .on_drop(cx.listener(Self::drop_paths))
             // While the URL field owns focus, keys and paste belong to it.
-            .when(self.link_prompt.is_none(), |canvas| {
+            .when(self.link_prompt.is_none() && self.image_prompt.is_none(), |canvas| {
                 canvas
                     .key_context("Editor")
                     .on_key_down(cx.listener(Self::handle_key))
@@ -3006,7 +2977,13 @@ impl Render for Editor {
                     cx,
                     colors,
                 )
-            }))
+            }));
+        div().id("editor-container").flex().flex_col().flex_1().min_h_0()
+            .on_action(cx.listener(Self::find_action))
+            .on_action(cx.listener(Self::replace_action))
+            .children(self.render_find(cx, colors).map(|find| div().px(px(pt::LG)).child(find)))
+            .children(self.render_image_prompt(cx, colors).map(|prompt| div().px(px(pt::LG)).child(prompt)))
+            .child(canvas)
     }
 }
 
