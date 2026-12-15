@@ -1,4 +1,4 @@
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
 
 use gpui::{
     Context, Div, Entity, Focusable, KeyDownEvent, Role, Stateful, Window, div, prelude::*, px,
@@ -14,6 +14,7 @@ use crate::{FindInPost, ReplaceInPost};
 struct Hit {
     line: Option<usize>,
     source: Range<usize>,
+    display: Option<Range<usize>>,
     safe: bool,
 }
 
@@ -65,6 +66,38 @@ fn literal_matches(text: &str, query: &str, match_case: bool) -> Vec<Range<usize
             Some(boundaries[start].1..boundaries[end].1)
         })
         .collect()
+}
+
+fn replace_visible_at(line: &str, hit: &Hit, replacement: &str, has_next: bool) -> Option<String> {
+    let update = |value: &str| {
+        let mut candidate = line.to_owned();
+        candidate.replace_range(hit.source.clone(), value);
+        candidate
+    };
+    let Some(display) = &hit.display else {
+        return Some(update(replacement));
+    };
+    let original = markdown::document_line_view(line, false, has_next);
+    let mut expected = original.display;
+    expected.get(display.clone())?;
+    expected.replace_range(display.clone(), replacement);
+    let renders_as_expected = |candidate: &str| {
+        let view = markdown::document_line_view(candidate, false, has_next);
+        view.block == original.block && view.display == expected
+    };
+    let candidate = update(replacement);
+    if renders_as_expected(&candidate) {
+        return Some(candidate);
+    }
+    let mut escaped = String::new();
+    for ch in replacement.chars() {
+        if ch.is_ascii_punctuation() {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    let candidate = update(&escaped);
+    renders_as_expected(&candidate).then_some(candidate)
 }
 
 impl Editor {
@@ -151,6 +184,7 @@ impl Editor {
             .map(|source| Hit {
                 line: None,
                 source,
+                display: None,
                 safe: true,
             })
             .collect();
@@ -166,10 +200,11 @@ impl Editor {
                 let mapped = display
                     .as_ref()
                     .map_or_else(|| range.clone(), |view| view.source_range(range.clone()));
-                let safe = source.get(mapped.clone()) == visible.get(range);
+                let safe = source.get(mapped.clone()) == visible.get(range.clone());
                 hits.push(Hit {
                     line: Some(line),
                     source: mapped,
+                    display: (!literal).then_some(range),
                     safe,
                 });
             }
@@ -214,6 +249,12 @@ impl Editor {
         cx.notify();
     }
 
+    pub(super) fn restore_find_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.find_bar.as_ref().map(|bar| bar.active) {
+            self.select_find_hit(active, cx);
+        }
+    }
+
     fn move_find(&mut self, previous: bool, cx: &mut Context<Self>) {
         let count = self.collect_hits().len();
         if count == 0 {
@@ -234,8 +275,8 @@ impl Editor {
     fn apply_find_replace(&mut self, all: bool, cx: &mut Context<Self>) {
         let Some(bar) = &self.find_bar else { return };
         let replacement = bar.replacement.read(cx).text().to_string();
-        let active = bar.active;
         let hits = self.collect_hits();
+        let active = bar.active.min(hits.len().saturating_sub(1));
         let selected = if all {
             hits.as_slice()
         } else {
@@ -248,29 +289,38 @@ impl Editor {
         let title_allowed =
             next_title == self.title || self.fm.clone().set_str("title", &next_title).is_ok();
         let mut skipped = 0;
-        let mut changes = Vec::new();
-        for hit in selected {
+        let mut changed = 0;
+        let mut next_lines = BTreeMap::new();
+        for hit in selected.iter().rev() {
             if !hit.safe || (hit.line.is_none() && !title_allowed) {
                 skipped += 1;
                 continue;
             }
-            let source = hit
-                .line
-                .map_or(self.title.as_str(), |line| self.lines[line].as_str());
-            if source[hit.source.clone()] != replacement {
-                changes.push(hit);
+            if let Some(line) = hit.line {
+                let source = next_lines
+                    .entry(line)
+                    .or_insert_with(|| self.lines[line].clone());
+                if source[hit.source.clone()] != replacement {
+                    if let Some(updated) =
+                        replace_visible_at(source, hit, &replacement, line + 1 < self.lines.len())
+                    {
+                        *source = updated;
+                        changed += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+            } else if self.title[hit.source.clone()] != replacement {
+                changed += 1;
             }
         }
-        let changed = changes.len();
         if changed != 0 {
             self.checkpoint(OpKind::Structural);
-            for hit in changes.into_iter().rev() {
-                let text = if let Some(line) = hit.line {
-                    &mut self.lines[line]
-                } else {
-                    &mut self.title
-                };
-                text.replace_range(hit.source.clone(), &replacement);
+            if title_allowed {
+                self.title = next_title;
+            }
+            for (line, updated) in next_lines {
+                self.lines[line] = updated;
             }
             self.anchor = None;
             self.title_cursor = self.title.chars().count();
@@ -282,7 +332,7 @@ impl Editor {
                 Some("Edit the title in Edit Front Matter to preserve the header.".into())
             } else if skipped != 0 {
                 Some(format!(
-                    "{skipped} match(es) span Markdown syntax. Edit in source mode."
+                    "{skipped} match(es) overlap Markdown syntax. Edit in source mode."
                 ))
             } else if all {
                 Some(format!("Replaced {changed} match(es)."))
@@ -451,6 +501,18 @@ mod tests {
             assert_eq!(editor.title, "سلام");
             assert_eq!(editor.lines[0], "**سلام** و [سلام](https://example.test/)");
         });
+    }
+
+    #[test]
+    fn formatted_replacement_escapes_a_bracket_in_a_link_label() {
+        let hit = Hit {
+            line: Some(0),
+            source: 1..6,
+            display: Some(0..5),
+            safe: true,
+        };
+        let actual = replace_visible_at("[label](target)", &hit, "a]b", false);
+        assert_eq!(actual.as_deref(), Some(r"[a\]b](target)"));
     }
 
     #[test]

@@ -416,6 +416,7 @@ impl Editor {
         self.restore(snap);
         self.last_op = None;
         self.after_edit(cx);
+        self.restore_find_selection(cx);
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
@@ -427,6 +428,7 @@ impl Editor {
         self.restore(snap);
         self.last_op = None;
         self.after_edit(cx);
+        self.restore_find_selection(cx);
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1429,6 +1431,7 @@ impl Editor {
         self.view_cache = None;
         self.wrap_cache = None;
         self.content_rev = self.content_rev.wrapping_add(1);
+        self.restore_find_selection(cx);
         cx.notify();
     }
 

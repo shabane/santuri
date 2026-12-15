@@ -98,6 +98,9 @@ pub struct Sidebar {
     popup: Option<FolderPopup>,
     outlining: bool,
     editor_observed: bool,
+    outline_focus: Option<FocusHandle>,
+    outline_cursor: usize,
+    outline_scroll: gpui::ScrollHandle,
 }
 
 impl Sidebar {
@@ -108,11 +111,24 @@ impl Sidebar {
             popup: None,
             outlining: false,
             editor_observed: false,
+            outline_focus: None,
+            outline_cursor: 0,
+            outline_scroll: gpui::ScrollHandle::new(),
         }
     }
 
     pub fn set_root(&mut self, root: Entity<Root>) {
         self.root = Some(root);
+    }
+
+    pub(crate) fn focus_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outlining = true;
+        self.popup = None;
+        self.outline_cursor = 0;
+        let focus = self.outline_focus.get_or_insert_with(|| cx.focus_handle());
+        window.focus(focus, cx);
+        self.outline_scroll.scroll_to_item(0);
+        cx.notify();
     }
 
     fn view_tabs(&self, cx: &mut Context<Self>, colors: Palette) -> Div {
@@ -124,42 +140,62 @@ impl Sidebar {
                 .label_sm().cursor_pointer().text_color(colors.on_variant)
                 .when(outline == self.outlining, |tab| tab.bg(colors.container).text_color(colors.on_surface))
                 .hover(|style| style.bg(colors.container))
-                .on_click(cx.listener(move |sidebar, _, _, cx| {
-                    sidebar.outlining = outline;
-                    sidebar.popup = None;
-                    cx.notify();
+                .on_click(cx.listener(move |sidebar, _, window, cx| {
+                    if outline {
+                        sidebar.focus_outline(window, cx);
+                    } else {
+                        sidebar.outlining = false;
+                        sidebar.popup = None;
+                        cx.notify();
+                    }
                 })).child(label));
         }
         tabs
     }
 
-    fn outline_view(&self, editor: Entity<crate::ui::editor::Editor>, cx: &mut Context<Self>, colors: Palette) -> Stateful<Div> {
+    fn outline_view(&self, editor: Entity<crate::ui::editor::Editor>, window: &Window, cx: &mut Context<Self>, colors: Palette) -> Stateful<Div> {
         let (headings, active) = editor.read(cx).outline();
-        let mut list = div().id("post-outline").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap(px(pt::XS));
+        let focused = self.outline_focus.as_ref().is_some_and(|focus| focus.is_focused(window));
+        let index = self.outline_cursor.min(headings.len().saturating_sub(1));
+        let rows_editor = editor.clone();
+        let mut list = div().id("post-outline").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap(px(pt::XS))
+            .track_scroll(&self.outline_scroll)
+            .when_some(self.outline_focus.as_ref(), |list, focus| list.track_focus(focus))
+            .on_key_down(cx.listener(move |sidebar, event: &KeyDownEvent, window, cx| {
+                let headings = editor.read(cx).outline().0;
+                let last = headings.len().saturating_sub(1);
+                match event.keystroke.key.as_str() {
+                    "up" => sidebar.outline_cursor = sidebar.outline_cursor.min(last).saturating_sub(1),
+                    "down" => sidebar.outline_cursor = (sidebar.outline_cursor + 1).min(last),
+                    "enter" | "space" => {
+                        if let Some(heading) = headings.get(sidebar.outline_cursor.min(last)) {
+                            editor.update(cx, |editor, cx| editor.jump_to_heading(heading.line, window, cx));
+                        }
+                    }
+                    "escape" => window.focus(&editor.focus_handle(cx), cx),
+                    _ => return,
+                }
+                sidebar.outline_scroll.scroll_to_item(sidebar.outline_cursor);
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }));
         if headings.is_empty() {
             return list.child(div().px(px(pt::SM)).label_sm().text_color(colors.on_variant).child("No headings in the open post."));
         }
-        for heading in headings {
+        for (row_index, heading) in headings.into_iter().enumerate() {
             let line = heading.line;
             let selected = active == Some(line);
-            let jump = editor.clone();
-            let keyboard_jump = editor.clone();
+            let jump = rows_editor.clone();
             list = list.child(div().id(("outline-heading", line)).role(Role::Button)
-                .focusable().tab_stop(true).aria_selected(selected)
+                .aria_selected(selected)
                 .px(px(pt::SM)).py(px(pt::XS)).rounded(px(radius::DEFAULT))
                 .pl(px(pt::SM) + px(8.0) * f32::from(heading.level.saturating_sub(1)))
                 .label_lg().truncate().cursor_pointer().text_color(colors.on_variant)
-                .when(selected, |row| row.bg(colors.container).text_color(colors.on_surface))
+                .when(selected || (focused && row_index == index), |row| row.bg(colors.container).text_color(colors.on_surface))
                 .hover(|style| style.bg(colors.container))
                 .on_click(cx.listener(move |_, _, window, cx| {
                     jump.update(cx, |editor, cx| editor.jump_to_heading(line, window, cx));
-                }))
-                .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        keyboard_jump.update(cx, |editor, cx| editor.jump_to_heading(line, window, cx));
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
                 }))
                 .child(heading.text));
         }
@@ -706,7 +742,7 @@ impl Render for Sidebar {
             .py(px(pt::LG))
             .children(has_site.then(|| self.view_tabs(cx, colors)))
             .when(has_site && self.outlining, |sidebar| {
-                sidebar.child(self.outline_view(editor, cx, colors))
+                sidebar.child(self.outline_view(editor, window, cx, colors))
             })
             .when(!has_site || !self.outlining, |sidebar| {
                 sidebar.child(
@@ -789,6 +825,47 @@ impl Render for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn quick_open_matches_the_displayed_path_and_outline_is_keyboard_accessible(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().to_path_buf();
+        let posts = path.join("content/posts");
+        std::fs::create_dir_all(&posts).unwrap();
+        std::fs::write(path.join("hugo.toml"), "title = 'Navigation test'").unwrap();
+        let first = posts.join("first.md");
+        let second = posts.join("second.md");
+        std::fs::write(&first, "First post\n").unwrap();
+        std::fs::write(&second, "## First heading\n\n## دوم\n").unwrap();
+        let site = crate::hugo::resolve_project(&path).unwrap().unwrap();
+        let window = cx.add_window(|window, cx| {
+            crate::bind_shortcuts(cx);
+            let editor = cx.new(crate::ui::editor::Editor::new);
+            let sidebar = cx.new(|_| Sidebar::new());
+            let top = cx.new(|_| crate::ui::top_bar::TopBar::new());
+            let drawer = cx.new(|_| crate::ui::settings_drawer::SettingsDrawer::new());
+            let mut root = Root::new(Some(site), top, sidebar, editor, drawer);
+            root.after_build(window, cx);
+            root.open_file(first, window, cx);
+            root
+        });
+        let mut view = gpui::VisualTestContext::from_window(window.into(), cx);
+        view.run_until_parked();
+        view.simulate_keystrokes("ctrl-p");
+        view.simulate_input("content/posts/second.md");
+        view.simulate_keystrokes("enter");
+        view.run_until_parked();
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&second));
+        });
+        view.simulate_keystrokes("ctrl-shift-o down enter");
+        view.run_until_parked();
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).editor.read(cx).outline().1, Some(2));
+        });
+    }
     use crate::hugo::FileEntry;
 
     fn entry(rel: &str) -> FileEntry {

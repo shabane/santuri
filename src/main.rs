@@ -53,6 +53,7 @@ actions!(
         OpenProject,
         FindInPost,
         ReplaceInPost,
+        OpenOutline,
         CloseEditor,
     ]
 );
@@ -1266,6 +1267,13 @@ impl Render for Root {
             .text_color(colors.on_surface)
             .on_action(cx.listener(|root, _: &OpenProject, _, cx| root.choose_project(cx)))
             .on_action(cx.listener(Self::show_quick_picker))
+            .on_action(cx.listener(|root, _: &OpenOutline, window, cx| {
+                if root.selected.is_some() {
+                    root.sidebar_visible = true;
+                    root.sidebar.update(cx, |sidebar, cx| sidebar.focus_outline(window, cx));
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|root, _: &CloseEditor, window, cx| {
                 if root.prepare_close(cx) {
                     window.remove_window();
@@ -1307,6 +1315,8 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenProject, None),
         KeyBinding::new("cmd-p", ui::quick_open::OpenQuickPicker, None),
         KeyBinding::new("ctrl-p", ui::quick_open::OpenQuickPicker, None),
+        KeyBinding::new("cmd-shift-o", OpenOutline, None),
+        KeyBinding::new("ctrl-shift-o", OpenOutline, None),
         KeyBinding::new("cmd-f", FindInPost, None),
         KeyBinding::new("ctrl-f", FindInPost, None),
         KeyBinding::new("cmd-alt-f", ReplaceInPost, None),
