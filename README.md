@@ -1,42 +1,54 @@
 # Santuri
 
-Minimalist distraction-free Hugo markdown editor. A native, GPU-accelerated desktop app (Rust + [GPUI](https://gpui.rs)) for writing Hugo posts: open a Hugo site folder, browse its `content/` tree, write in a calm centered canvas with auto-save, tweak front matter in a slide-over drawer, and preview via `hugo server`.
+Minimalist distraction-free Hugo markdown editor. A native, GPU-accelerated desktop app (Rust + [GPUI](https://gpui.rs)) for writing Hugo posts: open a Hugo site folder, browse its configured content folders, write in a calm centered canvas with auto-save, tweak front matter in a slide-over drawer, and preview via `hugo server`.
 
-## Prerequisites
+## Linux AppImage
 
-- Rust stable toolchain (`rustc` / `cargo`). MSRV is declared as 1.89 in `Cargo.toml`.
-- A `hugo` binary on your `PATH` for Live Preview (`hugo server -D`). The editor itself works without it, but preview needs it.
-- Linux: Wayland and/or X11 system dependencies for GPUI (fontconfig, clang, Mesa/OpenGL-type libraries, etc.). See the Installation section at <https://gpui.rs/docs/> for the current list — install those before building.
-- macOS / Windows: supported on a best-effort basis (see CI below); day-to-day development targets Linux.
-
-## Quickstart
+Download the x86_64 AppImage and matching `.sha256` file for your release. Santuri targets Ubuntu 24.04 LTS and Manjaro desktops with Wayland or X11, a working Vulkan driver, fontconfig, and the desktop's XDG portal and `xdg-open` for the file picker and preview. Install FUSE 2 support for a mounted launch or use the extraction instructions below.
 
 ```sh
-# From the repo root, open the bundled fixture site:
-cargo run -- demo-site
-
-# Or open any Hugo site folder:
-cargo run -- /path/to/your/hugo-site
+# Substitute the downloaded version.
+version=0.2.1
+app="Santuri-$version-x86_64.AppImage"
+sha256sum --check "$app.sha256"
+chmod +x "$app"
+"./$app"
 ```
 
-Then:
+A project path can follow the AppImage name. From the window, press `Ctrl+O` and choose the folder that contains your Hugo configuration. Pick a post and start writing. Santuri saves as you work. Open **Post Settings** to edit the draft flag and other front matter. The eye button opens Live Preview for the current post.
 
-1. Pick a post in the sidebar, or right-click a folder (including `content/`) to create a Markdown file or subfolder there.
-2. Write — the document auto-saves ~500 ms after you stop typing (watch the Saved / Saving… indicator in the top bar).
-3. Click the sliders icon to edit front matter (slug, tags, draft, cover image, theme fields).
-4. Click the eye icon for Live Preview (runs `hugo server -D`, opens `http://localhost:1313` in your browser).
-5. Click **Publish** (sets `draft = false` and saves).
+For preview, install your site's required `hugo` version and any theme tools such as Dart Sass. Put them on the `PATH` of the process that launches Santuri. Editing and saving a conventional local project work with Hugo absent. [Hugo on Linux](https://gohugo.io/installation/linux/)
 
-Useful shortcuts: `Ctrl/⌘+S` save now · `Ctrl/⌘+B` bold · `Ctrl/⌘+I` italic · `Ctrl/⌘+\`` toggle sidebar · `Ctrl/⌘+Z` / `Ctrl/⌘+Shift+Z` undo / redo.
+On systems without FUSE support, extract the package in an empty directory and launch the extracted copy. [AppImage extraction](https://docs.appimage.org/user-guide/troubleshooting/fuse.html)
 
-## Features (mapped to `docs/todo.md`)
+```sh
+"./$app" --appimage-extract
+./squashfs-root/AppRun /path/to/your/hugo-site
+```
 
-- **Phase 1 — App shell:** GPUI window with dark theme palette and a slim top navigation bar (sidebar toggle, project/theme pill, auto-save status, preview + settings icons, Publish button).
-- **Phase 2 — Hugo core & sidebar:** detects `hugo.toml` / `config.*`, extracts the theme name, scans the `content/` tree; collapsible left sidebar with Drafts filter and folder actions for creating Markdown files and directories; YAML/TOML front-matter parse + serialize that preserves unknown fields.
-- **Phase 3 — Writing canvas & auto-save:** centered borderless Title + Markdown Body canvas with 500 ms debounced auto-save and Saved / Saving… status.
-- **Phase 4 — Floating toolbar & inserter:** selection-anchored formatting toolbar (bold, italic, link, headings, list, code, quote) and an empty-line `+` inserter for images (auto-copied into page bundles or `static/`), code blocks, and dividers.
-- **Phase 5 — Settings drawer:** slide-over drawer with cover-image picker, slug, meta description, tags/categories pills, draft toggle, plus auto-detected theme-specific fields.
-- **Phase 6 — Live server & polish:** managed `hugo server -D` child process with clean shutdown, Live Preview + Publish wiring, keyboard shortcuts; SVG icon set, mouse selection with real hit-testing, undo/redo stack, live `content/` watcher that never clobbers dirty buffers; 6 front-matter round-trip unit tests and a `demo-site/` fixture verified against a real `hugo server` (HTTP 200).
+## Run from source
+
+Install Rust stable and the platform build dependencies for GPUI. Then use `cargo run --locked -- demo-site` from the repository root, or replace `demo-site` with the path to your Hugo site. The checked-in demo uses a small fixture theme. [GPUI installation](https://gpui.rs/docs/)
+
+## Writing and preview
+
+- Santuri reads Hugo's effective development configuration, shows separate language roots, and creates standalone Markdown drafts or Hugo Page Bundles.
+- Auto-save starts after 200 ms without edits or after 750 ms of continuous pending edits. The **Saved** indicator reflects the latest version on disk. If another program edits the same file, Santuri keeps your changes available and offers **Save a Copy** and **Reload from Disk**.
+- The editor supports mixed Persian and English, formatting, an outline, a live word count, Find and Replace, and project-wide search. Import images as linked previews and files as Markdown attachments. Santuri copies them to the Page Bundle or site static folder.
+- **Post Settings** includes separate **Tags** and **Categories** fields, the **Draft** switch, and **Edit Front Matter** for YAML or TOML. Body edits preserve the existing front matter.
+- Live Preview saves the current post, resolves its local Hugo URL, and opens it in your browser. The preview server stops when you switch projects or close Santuri.
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl/⌘+O` | Open project |
+| `Ctrl/⌘+P` | Quick Open a post |
+| `Ctrl/⌘+F` | Find in the open post |
+| `Ctrl+H` (Linux and Windows), `⌘+Option+F` (macOS) | Replace in the open post |
+| `Ctrl/⌘+Shift+F` | Search across the project |
+| `Ctrl/⌘+S` | Save now |
+| `Ctrl/⌘+B`, `Ctrl/⌘+I`, `Ctrl/⌘+Z` | Bold, italic, undo |
+
+The [release verification guide](docs/release-verification.md) covers the AppImage build and the desktop checklist with clean upstream themes.
 
 ## Project structure
 
@@ -45,10 +57,10 @@ src/
   main.rs            # entry point, window + app state wiring
   theme.rs           # dark-mode palette
   hugo/              # Hugo integration (no UI)
-    project.rs       # site detection, theme name, content/ tree scan
-    frontmatter.rs   # YAML/TOML front-matter parse + serialize
+    project.rs       # site discovery, effective Hugo configuration, content trees
+    frontmatter.rs   # YAML/TOML front matter parsing and source edits
     document.rs      # open-file model
-    server.rs        # `hugo server -D` child-process lifecycle
+    server.rs        # local Hugo process and post URLs
   ui/                # GPUI components
     top_bar.rs       # slim navigation bar
     sidebar.rs       # collapsible content/ tree + drafts + new post

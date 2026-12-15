@@ -22,3 +22,42 @@ jobs:
         run: cargo test --locked
       - name: Build
         run: cargo build --locked
+
+  hugo-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_VERSION: 1.100.1
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libfontconfig1-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Install pinned Hugo
+        run: |
+          packaging/install-hugo.sh "$RUNNER_TEMP/santuri-tools"
+          printf '%s\n' "$RUNNER_TEMP/santuri-tools" >> "$GITHUB_PATH"
+      - name: Test live preview with Hugo
+        env:
+          SANTURI_REQUIRE_HUGO: '1'
+        run: cargo +"$RUST_VERSION" test --locked hugo_integration -- --nocapture
+      - name: Test rendered editing output with Hugo
+        run: cargo +"$RUST_VERSION" test --locked saved_newlines_render_as_paragraphs_and_line_breaks_in_hugo -- --ignored
+      - name: Test editing with Hugo absent
+        run: |
+          test_binary=$(cargo +"$RUST_VERSION" test --locked --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "santuri" and .profile.test) | .executable')
+          test_name=tests::switching_posts_saves_pending_edits
+          mkdir "$RUNNER_TEMP/santuri-no-hugo"
+          export PATH="$RUNNER_TEMP/santuri-no-hugo"
+          listed_tests=$("$test_binary" --exact --list "$test_name")
+          [[ $listed_tests == "$test_name: test"$'\n'* ]]
+          "$test_binary" --exact "$test_name"

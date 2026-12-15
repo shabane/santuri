@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+# Resolve the mounted or extracted AppDir without changing the project's cwd.
+launcher=$(readlink -f -- "$0")
+exec "${launcher%/*}/usr/bin/santuri" "$@"
