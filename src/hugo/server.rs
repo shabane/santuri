@@ -1,14 +1,17 @@
 //! Managed Hugo child process for Live Preview in the system browser.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use super::{command_diagnostic, development_command};
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const FIRST_PORT: u16 = 1313;
@@ -17,10 +20,14 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const DIAGNOSTIC_LINES: usize = 8;
-const MAX_LOG_LINE_BYTES: u64 = 4096;
+const MAX_LOG_LINE_BYTES: u64 = 256 * 1024;
+const MAX_ERROR_CHARS: usize = 4096;
+const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const REBUILD_HISTORY: usize = 16;
 
 pub struct HugoServer {
     child: Child,
+    root: PathBuf,
     output: Arc<Mutex<HugoOutput>>,
     pub url: String,
 }
@@ -31,6 +38,17 @@ struct HugoOutput {
     port_in_use: bool,
     finished: bool,
     tail: VecDeque<String>,
+    events: Vec<PathBuf>,
+    rebuilding: Option<Rebuild>,
+    rebuilds: VecDeque<Rebuild>,
+}
+
+struct Rebuild {
+    started: Instant,
+    started_at: SystemTime,
+    paths: Vec<PathBuf>,
+    error: Option<String>,
+    full: bool,
 }
 
 impl HugoOutput {
@@ -50,15 +68,50 @@ impl HugoOutput {
             || (lower.starts_with("port ")
                 && lower.contains("already in use, attempting to use an available port"))
             || lower.starts_with(&format!("error: port {port} already in use"));
+        if complete {
+            self.record_rebuild(line);
+        }
+        if line.starts_with("DEBUG ") || line.starts_with("INFO ") {
+            return;
+        }
         if self.tail.len() == DIAGNOSTIC_LINES {
             self.tail.pop_front();
         }
         let limit = if is_error_line(line) {
-            MAX_LOG_LINE_BYTES as usize
+            MAX_ERROR_CHARS
         } else {
             512
         };
         self.tail.push_back(line.chars().take(limit).collect());
+    }
+
+    fn record_rebuild(&mut self, line: &str) {
+        if let Some(events) = line.strip_prefix("DEBUG Received System Events:") {
+            self.events = event_paths(events);
+        } else if line.starts_with("Change")
+            && line.contains("rebuilding site (#")
+            && !line.starts_with("Change of Static files ")
+        {
+            self.rebuilding = Some(Rebuild {
+                started: Instant::now(),
+                started_at: SystemTime::now(),
+                paths: std::mem::take(&mut self.events),
+                error: None,
+                full: false,
+            });
+        } else if let Some(rebuild) = self.rebuilding.as_mut() {
+            if is_error_line(line) {
+                rebuild.error = Some(line.chars().take(MAX_ERROR_CHARS).collect());
+            }
+            if line.starts_with("Total in ") || line.starts_with("Rebuilt in ") {
+                let mut rebuild = self.rebuilding.take().expect("a build is running");
+                rebuild.full = line.starts_with("Rebuilt in ");
+                if self.rebuilds.len() == REBUILD_HISTORY {
+                    self.rebuilds.pop_front();
+                }
+                self.rebuilds.push_back(rebuild);
+            }
+        }
     }
 
     fn describe(&self, mut message: String) -> String {
@@ -138,12 +191,18 @@ impl HugoServer {
         let monitoring_error = |err| format!("Could not capture Hugo output: {err}");
         let (reader, writer) = io::pipe().map_err(monitoring_error)?;
         let stderr = writer.try_clone().map_err(monitoring_error)?;
-        let child = Command::new("hugo")
-            .args(["server", "-D", "--bind", "127.0.0.1", "--port"])
+        let child = development_command(site_root)
+            .args([
+                "server",
+                "-D",
+                "--disableFastRender",
+                "--logLevel",
+                "debug",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+            ])
             .arg(port.to_string())
-            .env("NO_COLOR", "1")
-            .current_dir(site_root)
-            .stdin(Stdio::null())
             .stdout(writer)
             .stderr(stderr)
             .spawn()
@@ -156,6 +215,7 @@ impl HugoServer {
             })?;
         let server = Self {
             child,
+            root: site_root.to_path_buf(),
             output: Arc::new(Mutex::new(HugoOutput::default())),
             url: String::new(),
         };
@@ -238,6 +298,15 @@ impl HugoServer {
             .map_err(|err| format!("Could not check the Hugo preview process: {err}"))
     }
 
+    /// A worker can resolve a page without taking ownership of the managed server.
+    pub fn page_preview(&self) -> HugoPagePreview {
+        HugoPagePreview {
+            root: self.root.clone(),
+            home: self.url.clone(),
+            output: self.output.clone(),
+        }
+    }
+
     /// A nonblocking process check for an already-running preview.
     pub fn check_running(&mut self) -> Result<(), String> {
         match self.try_wait()? {
@@ -260,7 +329,7 @@ impl Drop for HugoServer {
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Relaxed) {
-        return Err("Hugo Live Preview startup was cancelled.".to_string());
+        return Err("Hugo Live Preview was cancelled.".to_string());
     }
     Ok(())
 }
@@ -288,20 +357,277 @@ fn announced_path(line: &str, port: u16) -> Option<&str> {
 }
 
 fn responds_to_http(addr: SocketAddr, path: &str) -> bool {
-    let request = || -> io::Result<bool> {
-        let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT)?;
-        stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
-        stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
-        let (path, _) = path.split_once('#').unwrap_or((path, ""));
-        write!(
-            stream,
-            "HEAD {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-        )?;
-        let mut prefix = [0; 7];
-        stream.read_exact(&mut prefix)?;
-        Ok(&prefix == b"HTTP/1.")
+    http_status(addr, path).is_ok()
+}
+
+fn http_status(addr: SocketAddr, path: &str) -> io::Result<u16> {
+    let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT)?;
+    stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
+    stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
+    write!(
+        stream,
+        "HEAD {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut status = String::new();
+    BufReader::new(stream).take(1024).read_line(&mut status)?;
+    let mut fields = status.split_ascii_whitespace();
+    if fields
+        .next()
+        .is_some_and(|version| version.starts_with("HTTP/1."))
+    {
+        if let Some(code) = fields.next().and_then(|code| code.parse().ok()) {
+            return Ok(code);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid HTTP status",
+    ))
+}
+
+/// Capture immediately before a save to distinguish its build from older output.
+#[derive(Clone, Copy, Debug)]
+pub struct PreviewCheckpoint(Instant);
+
+#[derive(Clone)]
+pub struct HugoPagePreview {
+    root: PathBuf,
+    home: String,
+    output: Arc<Mutex<HugoOutput>>,
+}
+
+impl HugoPagePreview {
+    pub fn checkpoint(&self) -> PreviewCheckpoint {
+        PreviewCheckpoint(Instant::now())
+    }
+
+    /// Resolve the saved document with Hugo and wait for its rendered local URL.
+    pub fn resolve_page(
+        &self,
+        source: &Path,
+        checkpoint: Option<PreviewCheckpoint>,
+        cancelled: &AtomicBool,
+    ) -> Result<String, String> {
+        check_cancelled(cancelled)?;
+        let canonical = source.canonicalize().map_err(|error| {
+            format!(
+                "Could not find {} for Live Preview: {error}",
+                source.display()
+            )
+        })?;
+        let modified = fs::metadata(&canonical)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        let deadline = Instant::now() + PAGE_TIMEOUT;
+        let output = list_content(&self.root, deadline, cancelled)?;
+        let permalink = content_permalink(&output.stdout, &self.root, source, &canonical)?;
+        let home = url::Url::parse(&self.home).map_err(|error| error.to_string())?;
+        let addr = SocketAddr::from((
+            LOOPBACK,
+            home.port().ok_or("Hugo did not report a preview port.")?,
+        ));
+        let (request, url) = local_permalink(&home, &permalink)?;
+        loop {
+            check_cancelled(cancelled)?;
+            if self.confirm_rebuild(source, &canonical, checkpoint, modified)? {
+                match http_status(addr, &request) {
+                    Ok(200..=299) => {
+                        check_cancelled(cancelled)?;
+                        return Ok(url);
+                    }
+                    Ok(status) => {
+                        return Err(format!(
+                            "Hugo could not serve the page for {} (HTTP {status}).",
+                            source.display()
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Timed out waiting for Hugo to serve the saved page for {}.",
+                    source.display()
+                ));
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn confirm_rebuild(
+        &self,
+        source: &Path,
+        canonical: &Path,
+        checkpoint: Option<PreviewCheckpoint>,
+        modified: Option<SystemTime>,
+    ) -> Result<bool, String> {
+        let output = self.output.lock().unwrap();
+        if output.finished {
+            return Err(output.describe("Hugo Live Preview stopped.".into()));
+        }
+        let Some(checkpoint) = checkpoint else {
+            return Ok(true);
+        };
+        let build = output.rebuilds.iter().rev().find(|build| {
+            build.started >= checkpoint.0
+                && modified.is_none_or(|modified| build.started_at >= modified)
+                && (build.full
+                    || build
+                        .paths
+                        .iter()
+                        .any(|path| path == source || path == canonical))
+        });
+        match build {
+            Some(build) if build.error.is_some() => Err(format!(
+                "Hugo could not rebuild the page for {}.\n{}",
+                source.display(),
+                build.error.as_deref().unwrap_or_default()
+            )),
+            Some(_) => Ok(true),
+            None => Ok(false),
+        }
+    }
+}
+
+fn event_paths(events: &str) -> Vec<PathBuf> {
+    // Hugo includes fsnotify's quoted absolute paths in each debug event batch.
+    // Decode the quoted form so spaces and Windows path separators survive.
+    let mut paths = Vec::new();
+    let mut open = None;
+    let mut escape = false;
+    for (index, ch) in events.char_indices() {
+        if escape {
+            escape = false;
+        } else if open.is_some() && ch == '\\' {
+            escape = true;
+        } else if ch == '"' {
+            if let Some(start) = open.take() {
+                if let Ok(path) = serde_json::from_str::<String>(&events[start..=index]) {
+                    paths.push(PathBuf::from(path));
+                }
+            } else {
+                open = Some(index);
+            }
+        }
+    }
+    paths
+}
+
+fn list_content(root: &Path, deadline: Instant, cancelled: &AtomicBool) -> Result<Output, String> {
+    // File-backed output lets the worker poll a cancellable child without blocking on its pipes.
+    let collect = || -> io::Result<Output> {
+        let mut stdout = tempfile::tempfile()?;
+        let mut stderr = tempfile::tempfile()?;
+        let mut child = development_command(root)
+            .args(["list", "all"])
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?)
+            .spawn()?;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline => {
+                    thread::sleep(POLL_INTERVAL);
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return match result {
+                        Err(error) => Err(error),
+                        Ok(_) if cancelled.load(Ordering::Relaxed) => Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Live Preview was cancelled",
+                        )),
+                        Ok(_) => Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Hugo timed out listing content",
+                        )),
+                    };
+                }
+            }
+        };
+        stdout.rewind()?;
+        stderr.rewind()?;
+        let mut output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        stdout.read_to_end(&mut output.stdout)?;
+        stderr.read_to_end(&mut output.stderr)?;
+        Ok(output)
     };
-    request().unwrap_or(false)
+    let output = collect().map_err(|error| format!("Could not list pages with Hugo: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not list pages with Hugo.\n{}",
+            command_diagnostic(&output)
+        ));
+    }
+    Ok(output)
+}
+
+fn content_permalink(
+    csv: &[u8],
+    root: &Path,
+    source: &Path,
+    canonical: &Path,
+) -> Result<String, String> {
+    let mut reader = csv::Reader::from_reader(csv);
+    let csv_error = |error| format!("Could not read the Hugo content listing: {error}");
+    let header = reader.headers().map_err(csv_error)?;
+    let column = |name| header.iter().position(|key| key.eq_ignore_ascii_case(name));
+    let (Some(path_column), Some(permalink_column)) = (column("path"), column("permalink")) else {
+        return Err("The Hugo content listing is missing its path or permalink column.".into());
+    };
+    for record in reader.records() {
+        let record = record.map_err(csv_error)?;
+        let Some(path) = record.get(path_column).map(|path| root.join(path)) else {
+            continue;
+        };
+        if path == source
+            || path == canonical
+            || path.canonicalize().is_ok_and(|path| path == canonical)
+        {
+            if let Some(permalink) = record.get(permalink_column).filter(|url| !url.is_empty()) {
+                return Ok(permalink.to_owned());
+            }
+        }
+    }
+    Err(format!(
+        "Hugo did not list a preview page for {}.",
+        source.display()
+    ))
+}
+
+fn local_permalink(home: &url::Url, permalink: &str) -> Result<(String, String), String> {
+    let permalink = home
+        .join(permalink)
+        .map_err(|error| format!("Hugo returned an invalid permalink: {error}"))?;
+    if !matches!(permalink.scheme(), "http" | "https") {
+        return Err("Hugo returned a permalink with an unsupported URL scheme.".into());
+    }
+    let base = home.path().trim_end_matches('/');
+    let path = permalink.path();
+    let mut request = if path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        path.to_owned()
+    } else {
+        format!("{base}{path}")
+    };
+    if let Some(query) = permalink.query() {
+        request.push('?');
+        request.push_str(query);
+    }
+    let mut url = format!("{}{request}", home.origin().ascii_serialization());
+    if let Some(fragment) = permalink.fragment() {
+        url.push('#');
+        url.push_str(fragment);
+    }
+    Ok((request, url))
 }
 
 /// Open the ready local preview and surface launcher errors.
@@ -468,6 +794,334 @@ mod tests {
         assert_eq!(diagnostic.chars().count(), DIAGNOSTIC_LINES * 513);
     }
 
+    #[test]
+    fn resolves_csv_by_header_and_preserves_the_encoded_base_path() {
+        let root = Path::new("/test/site");
+        let source = root.join("articles/annual,report.md");
+        let csv = b"title,permalink,path\n\"An, update\",https://example.test/blog/%D9%81/,\"articles/annual,report.md\"\n";
+        let permalink = content_permalink(csv, root, &source, &source).unwrap();
+        let home = url::Url::parse("http://127.0.0.1:1314/blog/").unwrap();
+        assert_eq!(
+            local_permalink(&home, &permalink).unwrap(),
+            (
+                "/blog/%D9%81/".into(),
+                "http://127.0.0.1:1314/blog/%D9%81/".into()
+            )
+        );
+        assert_eq!(
+            local_permalink(&home, "https://example.test/blogging/a/?q=x#details").unwrap(),
+            (
+                "/blog/blogging/a/?q=x".into(),
+                "http://127.0.0.1:1314/blog/blogging/a/?q=x#details".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_rebuild_must_follow_the_checkpoint_and_include_the_exact_source() {
+        let preview = HugoPagePreview {
+            root: "/test/site".into(),
+            home: "http://127.0.0.1:1313/".into(),
+            output: Arc::default(),
+        };
+        let source = Path::new("/test/site/articles/with space.md");
+        let other = Path::new("/test/site/persian/with space.md");
+        let simulate = |path: &Path, complete| {
+            let paths = format!(
+                "DEBUG Received System Events: [CREATE {}]",
+                serde_json::to_string(path).unwrap()
+            );
+            let mut output = preview.output.lock().unwrap();
+            output.record(&paths, 1313, true);
+            output.record(
+                "Change of Static files detected, rebuilding site (#1).",
+                1313,
+                true,
+            );
+            output.record("Change detected, rebuilding site (#1).", 1313, true);
+            if complete {
+                output.record("Total in 1 ms", 1313, true);
+            }
+        };
+        simulate(source, true);
+        let checkpoint = Some(preview.checkpoint());
+        simulate(other, true);
+        assert!(
+            !preview
+                .confirm_rebuild(source, source, checkpoint, None)
+                .unwrap()
+        );
+        simulate(source, false);
+        assert!(
+            !preview
+                .confirm_rebuild(source, source, checkpoint, None)
+                .unwrap()
+        );
+        preview
+            .output
+            .lock()
+            .unwrap()
+            .record("Total in 1 ms", 1313, true);
+        assert!(
+            preview
+                .confirm_rebuild(source, source, checkpoint, None)
+                .unwrap()
+        );
+    }
+
+    fn integration_hugo_available() -> bool {
+        let available = Command::new("hugo")
+            .arg("version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !available {
+            assert_ne!(
+                std::env::var("SANTURI_REQUIRE_HUGO").as_deref(),
+                Ok("1"),
+                "Hugo must be available for this fixture"
+            );
+            eprintln!("Skipping the Hugo integration fixture because Hugo is unavailable.");
+        }
+        available
+    }
+
+    fn fixture_file(root: &Path, path: &str, text: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn rendered_page(url: &str) -> String {
+        let url = url::Url::parse(url).unwrap();
+        let addr = SocketAddr::from((LOOPBACK, url.port().unwrap()));
+        let mut connection = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            connection,
+            "GET {} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
+            url.path()
+        )
+        .unwrap();
+        let mut response = String::new();
+        connection.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        response
+    }
+
+    static HUGO_INTEGRATION_SERVER: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn hugo_integration_conventional_site_process_lifecycle() {
+        if !integration_hugo_available() {
+            return;
+        }
+        let _lock = HUGO_INTEGRATION_SERVER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fixture_file(root, "hugo.toml", "baseURL = 'https://example.test/'\n");
+        fixture_file(root, "layouts/_default/single.html", "{{ .Content }}");
+        fixture_file(
+            root,
+            "content/posts/conventional.md",
+            "---\ntitle: Conventional\ndraft: true\n---\nConventional draft content",
+        );
+        let project = super::super::resolve_project(root).unwrap().unwrap();
+        assert_eq!(project.content_roots[0].path, project.root.join("content"));
+        let cancelled = AtomicBool::new(false);
+        let mut server = HugoServer::start(&project.root, &cancelled).unwrap();
+        let preview = server.page_preview();
+        let url = preview
+            .resolve_page(
+                &project.root.join("content/posts/conventional.md"),
+                None,
+                &cancelled,
+            )
+            .unwrap();
+        assert!(rendered_page(&url).contains("Conventional draft content"));
+        server.check_running().unwrap();
+        drop(server);
+        assert!(
+            TcpStream::connect(SocketAddr::from((
+                LOOPBACK,
+                url::Url::parse(&url).unwrap().port().unwrap()
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hugo_integration_effective_project_creation_and_preview() {
+        use super::super::{NewEntryKind, resolve_project, scan_content_root};
+
+        if !integration_hugo_available() {
+            return;
+        }
+        let _lock = HUGO_INTEGRATION_SERVER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fixture_file(
+            root,
+            "config/_default/hugo.toml",
+            "baseURL = 'https://example.test/blog/'\ncontentDir = 'articles'\nstaticDir = ['media', 'extra']\n\
+             defaultContentLanguage = 'en'\ndisableLanguages = ['de']\n\
+             [languages.en]\nlabel = 'English'\nweight = 1\n\
+             [languages.fa]\nlabel = 'فارسی'\ncontentDir = 'persian'\nweight = 2\n\
+             [languages.de]\ncontentDir = 'german'\n\
+             [permalinks.page]\nposts = '/notes/:slug/'\n",
+        );
+        fixture_file(
+            root,
+            "config/development/hugo.toml",
+            "contentDir = 'articles-dev'\n",
+        );
+        fixture_file(root, "layouts/_default/single.html", "{{ .Content }}");
+        fixture_file(
+            root,
+            "archetypes/posts.md",
+            "---\ntitle: 'A, {{ .Name | title }}'\ndraft: false\ncustom: preserve\ndate: {{ .Date }}\n---\nExpanded {{ .Name }} body\n",
+        );
+        fixture_file(
+            root,
+            "archetypes/guides/index.md",
+            "---\ntitle: 'Bundle {{ .Name }}'\ndraft: false\n---\nBundle body\n",
+        );
+        fixture_file(root, "archetypes/guides/resource.txt", "Bundle resource");
+        fixture_file(root, "archetypes/broken.md", "{{ missingFunction }}");
+        fs::create_dir_all(root.join("articles-dev/guides")).unwrap();
+        fs::create_dir_all(root.join("articles-dev/broken")).unwrap();
+        fs::create_dir_all(root.join("persian/posts")).unwrap();
+
+        let project = resolve_project(root).unwrap().unwrap();
+        let root = &project.root;
+        assert_eq!(project.base_path, "/blog/");
+        assert_eq!(project.static_dir, root.join("media"));
+        assert_eq!(project.content_roots.len(), 2);
+        let en = &project.content_roots[0];
+        let fa = &project.content_roots[1];
+        assert_eq!(en.path, root.join("articles-dev"));
+        assert_eq!(en.language_labels, ["English"]);
+        assert_eq!(fa.path, root.join("persian"));
+        assert_eq!(fa.language_labels, ["فارسی"]);
+        assert!(!root.join("content").exists());
+
+        let mut post = project
+            .create_entry(
+                &fa.path,
+                Path::new("posts"),
+                "spring trip",
+                NewEntryKind::File,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(post.path, fa.path.join("posts/spring trip.md"));
+        assert!(post.title.starts_with("A, Spring"), "{}", post.title);
+        assert_eq!(post.fm.get_bool("draft"), Some(true));
+        assert_eq!(post.fm.get_str("custom").as_deref(), Some("preserve"));
+        assert!(post.fm.get_str("date").is_some());
+        assert!(
+            post.body.contains("Expanded spring trip body"),
+            "{}",
+            post.body
+        );
+        post.fm.set_str("slug", "مسیر");
+        post.save().unwrap();
+
+        let file_bundle = project
+            .create_entry(
+                &fa.path,
+                Path::new("posts"),
+                "from-file.v2",
+                NewEntryKind::Bundle,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            file_bundle.path,
+            fa.path.join("posts/from-file.v2/index.md")
+        );
+        assert!(file_bundle.body.contains("Expanded"));
+        assert_eq!(file_bundle.fm.get_bool("draft"), Some(true));
+
+        let bundle = project
+            .create_entry(
+                &en.path,
+                Path::new("guides"),
+                "spring.v2",
+                NewEntryKind::Bundle,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(bundle.path, en.path.join("guides/spring.v2/index.md"));
+        assert_eq!(bundle.fm.get_bool("draft"), Some(true));
+        assert_eq!(
+            fs::read_to_string(en.path.join("guides/spring.v2/resource.txt")).unwrap(),
+            "Bundle resource"
+        );
+        assert!(
+            project
+                .create_entry(
+                    &en.path,
+                    Path::new("guides"),
+                    "spring.v2",
+                    NewEntryKind::Bundle
+                )
+                .is_err()
+        );
+        let error = project
+            .create_entry(
+                &en.path,
+                Path::new("broken"),
+                "template",
+                NewEntryKind::File,
+            )
+            .unwrap_err();
+        assert!(error.contains("missingFunction"), "{error}");
+        assert!(error.contains("template.md"), "{error}");
+        let (files, _) = scan_content_root(fa);
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| file.draft));
+
+        let _fallback = TcpListener::bind((LOOPBACK, FIRST_PORT)).ok();
+        let cancelled = AtomicBool::new(false);
+        let server = HugoServer::start(root, &cancelled).unwrap();
+        assert!(!server.url.contains(&format!(":{FIRST_PORT}/")));
+        let preview = server.page_preview();
+        let first = preview.resolve_page(&post.path, None, &cancelled).unwrap();
+        assert!(
+            first.ends_with("/blog/fa/notes/%D9%85%D8%B3%DB%8C%D8%B1/"),
+            "{first}"
+        );
+        assert!(rendered_page(&first).contains("Expanded spring trip body"));
+        let bundle_url = preview
+            .resolve_page(&bundle.path, None, &cancelled)
+            .unwrap();
+        assert!(rendered_page(&bundle_url).contains("Bundle body"));
+
+        let checkpoint = preview.checkpoint();
+        post.body = "Updated content at the existing permalink.\n".into();
+        post.save().unwrap();
+        let updated = preview
+            .resolve_page(&post.path, Some(checkpoint), &cancelled)
+            .unwrap();
+        assert_eq!(updated, first);
+        assert!(rendered_page(&updated).contains("Updated content at the existing permalink"));
+
+        let checkpoint = preview.checkpoint();
+        post.fm.set_str("slug", "the-new-slug");
+        post.save().unwrap();
+        let moved = preview
+            .resolve_page(&post.path, Some(checkpoint), &cancelled)
+            .unwrap();
+        assert!(moved.ends_with("/blog/fa/notes/the-new-slug/"), "{moved}");
+        assert!(rendered_page(&moved).contains("Updated content at the existing permalink"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_existing_http_server_cannot_satisfy_readiness() {
@@ -477,6 +1131,7 @@ mod tests {
         let finished = AtomicBool::new(false);
         let mut server = HugoServer {
             child: Command::new("sleep").arg("3").spawn().unwrap(),
+            root: PathBuf::new(),
             output: Arc::default(),
             url: String::new(),
         };
@@ -485,6 +1140,8 @@ mod tests {
                 while !finished.load(Ordering::Relaxed) {
                     if let Ok((mut stream, _)) = listener.accept() {
                         stream.set_nonblocking(false).unwrap();
+                        let mut request = [0; 1024];
+                        let _ = stream.read(&mut request);
                         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                     }
                     thread::sleep(Duration::from_millis(1));
