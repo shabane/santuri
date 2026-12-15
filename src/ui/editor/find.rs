@@ -241,11 +241,30 @@ impl Editor {
         } else {
             hits.get(active..=active).unwrap_or_default()
         };
-        let skipped = selected.iter().filter(|hit| !hit.safe).count();
-        let changed = selected.len() - skipped;
+        let mut next_title = self.title.clone();
+        for hit in selected.iter().rev().filter(|hit| hit.line.is_none()) {
+            next_title.replace_range(hit.source.clone(), &replacement);
+        }
+        let title_allowed =
+            next_title == self.title || self.fm.clone().set_str("title", &next_title).is_ok();
+        let mut skipped = 0;
+        let mut changes = Vec::new();
+        for hit in selected {
+            if !hit.safe || (hit.line.is_none() && !title_allowed) {
+                skipped += 1;
+                continue;
+            }
+            let source = hit
+                .line
+                .map_or(self.title.as_str(), |line| self.lines[line].as_str());
+            if source[hit.source.clone()] != replacement {
+                changes.push(hit);
+            }
+        }
+        let changed = changes.len();
         if changed != 0 {
             self.checkpoint(OpKind::Structural);
-            for hit in selected.iter().rev().filter(|hit| hit.safe) {
+            for hit in changes.into_iter().rev() {
                 let text = if let Some(line) = hit.line {
                     &mut self.lines[line]
                 } else {
@@ -259,7 +278,9 @@ impl Editor {
             self.after_edit(cx);
         }
         if let Some(bar) = &mut self.find_bar {
-            bar.notice = if skipped != 0 {
+            bar.notice = if !title_allowed {
+                Some("Edit the title in Edit Front Matter to preserve the header.".into())
+            } else if skipped != 0 {
                 Some(format!(
                     "{skipped} match(es) span Markdown syntax. Edit in source mode."
                 ))
