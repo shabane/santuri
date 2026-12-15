@@ -42,6 +42,7 @@ Install Rust stable and the platform build dependencies for GPUI. Then use `carg
 | --- | --- |
 | `Ctrl/⌘+O` | Open project |
 | `Ctrl/⌘+P` | Quick Open a post |
+| `Ctrl/⌘+Shift+O` | Focus the outline. Use the arrow keys to select a heading and `Enter` to jump. |
 | `Ctrl/⌘+F` | Find in the open post |
 | `Ctrl+H` (Linux and Windows), `⌘+Option+F` (macOS) | Replace in the open post |
 | `Ctrl/⌘+Shift+F` | Search across the project |

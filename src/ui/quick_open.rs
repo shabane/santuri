@@ -22,34 +22,47 @@ fn project_path<'a>(file: &'a FileEntry, root: Option<&Path>) -> &'a Path {
         .unwrap_or(&file.rel)
 }
 
-fn ranked_files<'a>(files: &'a [FileEntry], root: Option<&Path>, query: &str) -> Vec<&'a FileEntry> {
+fn ranked_files<'a>(
+    files: &'a [FileEntry],
+    root: Option<&Path>,
+    query: &str,
+) -> Vec<&'a FileEntry> {
     let query = query.trim().to_lowercase();
     let mut ranked = Vec::new();
     for file in files {
         let name = file.rel.file_name().unwrap_or_default().to_string_lossy();
         let relative = file.rel.to_string_lossy();
         let displayed = project_path(file, root).to_string_lossy();
-        let rank = [&file.title, name.as_ref(), relative.as_ref(), displayed.as_ref()]
-            .into_iter()
-            .filter_map(|field| {
-                let field = field.to_lowercase();
-                if field == query {
-                    Some(0)
-                } else if field.starts_with(&query) {
-                    Some(1)
-                } else if field.contains(&query) {
-                    Some(2)
-                } else {
-                    None
-                }
-            })
-            .min();
+        let rank = [
+            &file.title,
+            name.as_ref(),
+            relative.as_ref(),
+            displayed.as_ref(),
+        ]
+        .into_iter()
+        .filter_map(|field| {
+            let field = field.to_lowercase();
+            if field == query {
+                Some(0)
+            } else if field.starts_with(&query) {
+                Some(1)
+            } else if field.contains(&query) {
+                Some(2)
+            } else {
+                None
+            }
+        })
+        .min();
         if let Some(rank) = rank {
             ranked.push((rank, file));
         }
     }
     ranked.sort_by(|(left_rank, left), (right_rank, right)| {
-        (left_rank, project_path(left, root), &left.path).cmp(&(right_rank, project_path(right, root), &right.path))
+        (left_rank, project_path(left, root), &left.path).cmp(&(
+            right_rank,
+            project_path(right, root),
+            &right.path,
+        ))
     });
     ranked.into_iter().map(|(_, file)| file).collect()
 }
