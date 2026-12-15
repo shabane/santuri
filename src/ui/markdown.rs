@@ -50,6 +50,68 @@ pub enum Block {
     Rule,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heading {
+    pub line: usize,
+    pub column: usize,
+    pub level: u8,
+    pub text: String,
+}
+
+/// In-memory headings in document order, with logical editor coordinates.
+pub fn headings(lines: &[String]) -> Vec<Heading> {
+    let mut headings = Vec::new();
+    let mut paragraph_start = None;
+    for (line, kind) in line_kinds(lines).into_iter().enumerate() {
+        let source = &lines[line];
+        if kind != LineKind::Text
+            || source.trim().is_empty()
+            || source.starts_with("    ")
+            || source.starts_with('\t')
+        {
+            paragraph_start = None;
+            continue;
+        }
+        let (block, content) = block_content(source);
+        if let Block::Heading(level) = block {
+            headings.push(Heading {
+                line,
+                column: source[..content.start].chars().count(),
+                level,
+                text: line_view(source).display,
+            });
+            paragraph_start = None;
+            continue;
+        }
+        let trimmed = source.trim_matches([' ', '\t']);
+        let underline = match trimmed.as_bytes().first() {
+            Some(b'=') if trimmed.bytes().all(|byte| byte == b'=') => Some(1),
+            Some(b'-') if trimmed.bytes().all(|byte| byte == b'-') => Some(2),
+            _ => None,
+        };
+        if let Some(level) = underline
+            && let Some(start) = paragraph_start.take()
+        {
+            let text = lines[start..line]
+                .iter()
+                .map(|part| inline_view(part.trim()).display)
+                .collect::<Vec<_>>()
+                .join(" ");
+            headings.push(Heading {
+                line: start,
+                column: lines[start].chars().take_while(|ch| *ch == ' ').count(),
+                level,
+                text,
+            });
+        } else if block == Block::Text && !source.trim_start().starts_with('<') {
+            paragraph_start.get_or_insert(line);
+        } else {
+            paragraph_start = None;
+        }
+    }
+    headings
+}
+
 /// View of one source line: display text + style runs + both mappings.
 /// `src_to_disp` has an entry for every source char boundary (markers
 /// collapse to the adjacent display position). `disp_to_src` has an entry
@@ -323,21 +385,26 @@ fn inline_view(source: &str) -> LineView {
     let mut i = 0usize;
 
     while i < n {
-        // Image `![alt](src)` — display alt, hide markup.
-        if bytes[i] == b'!' && i + 1 < n && bytes[i + 1] == b'[' {
-            if let Some((alt_s, alt_e, end)) = scan_bracket_paren(source, i + 1) {
+        // Images, including clickable images, display their alt text inline.
+        if source[i..].starts_with("![") || source[i..].starts_with("[![") {
+            if let Some((alt_s, alt_e, _, end)) = image_range(source, i) {
                 let alt = &source[alt_s..alt_e];
-                map_src(i, display.len(), &mut src_to_disp);
-                map_src(i + 1, display.len(), &mut src_to_disp);
-                for (rel, _) in alt.char_indices() {
-                    let ch_len = alt[rel..].chars().next().unwrap().len_utf8();
+                for (offset, _) in source[i..alt_s].char_indices() {
+                    map_src(i + offset, display.len(), &mut src_to_disp);
+                }
+                let mut chars = alt.char_indices().peekable();
+                while let Some((mut rel, mut ch)) = chars.next() {
+                    if ch == '\\' && chars.peek().is_some_and(|(_, next)| next.is_ascii_punctuation()) {
+                        map_src(alt_s + rel, display.len(), &mut src_to_disp);
+                        (rel, ch) = chars.next().unwrap();
+                    }
                     map_both(
                         alt_s + rel,
                         display.len(),
                         &mut src_to_disp,
                         &mut disp_to_src,
                     );
-                    display.push_str(&alt[rel..rel + ch_len]);
+                    display.push(ch);
                 }
                 map_both(alt_e, display.len(), &mut src_to_disp, &mut disp_to_src);
                 let mut s = alt_e;
@@ -749,20 +816,41 @@ fn scan_bracket_paren(source: &str, open: usize) -> Option<(usize, usize, usize)
     if !source[after_bracket..].starts_with('(') {
         return None;
     }
-    let url_start = after_bracket + 1;
+    let end = scan_link_destination(source, after_bracket)?;
+    Some((text_start, text_end, end))
+}
+
+fn scan_link_destination(source: &str, open: usize) -> Option<usize> {
+    if source.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let url_start = open + 1;
     let mut depth = 1usize;
     let mut j = url_start;
+    let mut quoted = None;
     while j < source.len() {
         let b = source.as_bytes()[j];
         if b == b'\\' && source.as_bytes().get(j + 1).is_some_and(u8::is_ascii_punctuation) {
             j += 2;
             continue;
+        } else if let Some(quote) = quoted {
+            if b == quote {
+                quoted = None;
+            }
+        } else if (b == b'\'' || b == b'"')
+            && j > url_start
+            && source.as_bytes()[j - 1].is_ascii_whitespace()
+            && depth == 1
+        {
+            quoted = Some(b);
+        } else if b == b'<' && j == url_start {
+            quoted = Some(b'>');
         } else if b == b'(' {
             depth += 1;
         } else if b == b')' {
             depth -= 1;
             if depth == 0 {
-                return Some((text_start, text_end, j + 1));
+                return Some(j + 1);
             }
         }
         let ch_len = source[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
@@ -776,19 +864,73 @@ fn scan_bracket_paren(source: &str, open: usize) -> Option<(usize, usize, usize)
 /// If the whole line is an image `![alt](src)` (surrounding whitespace
 /// allowed), return its parts.
 pub fn parse_image_block(line: &str) -> Option<(String, String)> {
-    let t = line.trim();
-    if !t.starts_with("![") {
+    let detail = image_details(line)?;
+    Some((detail.alt, detail.src))
+}
+
+/// Alt-text range, end of the image, and end of its optional link wrapper.
+fn image_range(source: &str, start: usize) -> Option<(usize, usize, usize, usize)> {
+    let wrapped = source[start..].starts_with("[![");
+    let image = start + usize::from(wrapped);
+    if !source[image..].starts_with("![") {
         return None;
     }
-    let (alt_s, alt_e, end) = scan_bracket_paren(t, 1)?;
+    let (alt_s, alt_e, inner) = scan_bracket_paren(source, image + 1)?;
+    let end = if wrapped {
+        if source.as_bytes().get(inner) != Some(&b']') {
+            return None;
+        }
+        scan_link_destination(source, inner + 1)?
+    } else {
+        inner
+    };
+    Some((alt_s, alt_e, inner, end))
+}
+
+pub struct ImageDetails {
+    pub alt: String,
+    pub src: String,
+    pub title: Option<String>,
+    pub link: Option<String>,
+}
+
+pub fn image_details(line: &str) -> Option<ImageDetails> {
+    let t = line.trim();
+    let (alt_s, alt_e, inner, end) = image_range(t, 0)?;
     if end != t.len() {
         return None;
     }
-    let alt = t[alt_s..alt_e].to_string();
-    let paren_open = t[alt_e + 1..].find('(').map(|r| alt_e + 1 + r)?;
-    let src = t[paren_open + 1..t.len() - 1].trim().to_string();
-    let src = split_src_title(&src);
-    Some((alt, src))
+    let (src, title) = split_image_target(&t[alt_e + 2..inner - 1]);
+    let link = (inner < end).then(|| split_image_target(&t[inner + 2..end - 1]).0);
+    Some(ImageDetails {
+        alt: unescape_punctuation(&t[alt_s..alt_e]),
+        src,
+        title,
+        link,
+    })
+}
+
+pub fn image_markdown(alt: &str, src: &str, title: Option<&str>, href: Option<&str>) -> String {
+    let mut body = format_link(alt, src);
+    if let Some(title) = title.filter(|title| !title.is_empty()) {
+        body.pop();
+        body.push_str(" \"");
+        for ch in title.chars() {
+            if matches!(ch, '\\' | '"') {
+                body.push('\\');
+            }
+            body.push(ch);
+        }
+        body.push_str("\")");
+    }
+    match href {
+        Some(href) => {
+            // Build the href using the same escaping as ordinary links.
+            let link = format_link("", href);
+            format!("[!{body}{}", &link[1..])
+        }
+        None => format!("!{body}"),
+    }
 }
 
 /// Fenced-code-block role of one source line.
@@ -861,17 +1003,44 @@ pub fn line_kinds(lines: &[String]) -> Vec<LineKind> {
     out
 }
 
-fn split_src_title(src: &str) -> String {
-    for (i, c) in src.char_indices() {
-        if c == '"' || c == '\'' {
-            return src[..i].trim_end().to_string();
+fn unescape_punctuation(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            out.push(chars.next().unwrap());
+        } else {
+            out.push(ch);
         }
     }
-    let s = src.trim();
-    if s.starts_with('<') && s.ends_with('>') && s.len() >= 2 {
-        return s[1..s.len() - 1].to_string();
+    out
+}
+
+fn split_image_target(text: &str) -> (String, Option<String>) {
+    let text = text.trim();
+    if let Some(angle) = text.strip_prefix('<')
+        && let Some((src, rest)) = angle.split_once('>')
+    {
+        return (unescape_punctuation(src), image_title(rest));
     }
-    s.to_string()
+    for (byte, ch) in text.char_indices() {
+        if ch.is_ascii_whitespace() {
+            if let Some(title) = image_title(&text[byte..]) {
+                return (unescape_punctuation(&text[..byte]), Some(title));
+            }
+        }
+    }
+    (unescape_punctuation(text), None)
+}
+
+fn image_title(text: &str) -> Option<String> {
+    let text = text.trim();
+    let quote = text.chars().next()?;
+    if !matches!(quote, '\'' | '"' | '(') {
+        return None;
+    }
+    let end = if quote == '(' { ')' } else { quote };
+    text[1..].strip_suffix(end).map(unescape_punctuation)
 }
 
 /// Resolve a Markdown image `src` to a local file.
@@ -1011,6 +1180,26 @@ mod tests {
             Some(PathBuf::from("/site/content/posts/x.png"))
         );
         assert_eq!(resolve_image_path("https://x/y.png", post, site), None);
+    }
+
+    #[test]
+    fn linked_image_preserves_image_metadata_and_original_file() {
+        let line = image_markdown("طلوع [دماوند]", "a%20b.png", Some("نما \"۱\")"), Some("a%20b.png"));
+        let details = image_details(&line).unwrap();
+        assert_eq!(details.alt, "طلوع [دماوند]");
+        assert_eq!(details.src, "a%20b.png");
+        assert_eq!(details.title.as_deref(), Some("نما \"۱\")"));
+        assert_eq!(details.link.as_deref(), Some("a%20b.png"));
+        assert_eq!(line_view(&line).display, "طلوع [دماوند]");
+    }
+
+    #[test]
+    fn outline_uses_logical_heading_positions_and_skips_code() {
+        let lines = ["## **تیتر**", "", "```md", "## Code", "```", "", "تیتر", "دوم", "---", "", "---", "    # sample", "# تیتر"]
+            .map(str::to_string);
+        let entries = headings(&lines);
+        let list: Vec<_> = entries.iter().map(|h| (h.line, h.level, h.text.as_str())).collect();
+        assert_eq!(list, [(0, 2, "تیتر"), (6, 2, "تیتر دوم"), (12, 1, "تیتر")]);
     }
 
     #[test]

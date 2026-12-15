@@ -13,6 +13,8 @@
 //! anywhere jumps back to the title, `Tab` in the body inserts two spaces.
 
 use std::collections::HashMap;
+mod outline;
+
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;

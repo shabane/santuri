@@ -87,6 +87,8 @@ pub struct Sidebar {
     root: Option<Entity<Root>>,
     expanded: BTreeSet<PathBuf>,
     popup: Option<FolderPopup>,
+    outlining: bool,
+    editor_observed: bool,
 }
 
 impl Sidebar {
@@ -95,6 +97,8 @@ impl Sidebar {
             root: None,
             expanded: BTreeSet::new(),
             popup: None,
+            outlining: false,
+            editor_observed: false,
         }
     }
 
@@ -102,9 +106,61 @@ impl Sidebar {
         self.root = Some(root);
     }
 
+    fn view_tabs(&self, cx: &mut Context<Self>, colors: Palette) -> Div {
+        let mut tabs = div().flex().gap(px(pt::XS));
+        for (outline, label) in [(false, "Files"), (true, "Outline")] {
+            tabs = tabs.child(div().id(label).role(Role::Button).tab_stop(true)
+                .aria_selected(outline == self.outlining)
+                .px(px(pt::SM)).py(px(pt::XS)).rounded(px(radius::DEFAULT))
+                .label_sm().cursor_pointer().text_color(colors.on_variant)
+                .when(outline == self.outlining, |tab| tab.bg(colors.container).text_color(colors.on_surface))
+                .hover(|style| style.bg(colors.container))
+                .on_click(cx.listener(move |sidebar, _, _, cx| {
+                    sidebar.outlining = outline;
+                    sidebar.popup = None;
+                    cx.notify();
+                })).child(label));
+        }
+        tabs
+    }
+
+    fn outline_view(&self, editor: Entity<crate::ui::editor::Editor>, cx: &mut Context<Self>, colors: Palette) -> Stateful<Div> {
+        let (headings, active) = editor.read(cx).outline();
+        let mut list = div().id("post-outline").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap(px(pt::XS));
+        if headings.is_empty() {
+            return list.child(div().px(px(pt::SM)).label_sm().text_color(colors.on_variant).child("No headings in the open post."));
+        }
+        for heading in headings {
+            let line = heading.line;
+            let selected = active == Some(line);
+            let jump = editor.clone();
+            let keyboard_jump = editor.clone();
+            list = list.child(div().id(("outline-heading", line)).role(Role::Button)
+                .focusable().tab_stop(true).aria_selected(selected)
+                .px(px(pt::SM)).py(px(pt::XS)).rounded(px(radius::DEFAULT))
+                .pl(px(pt::SM) + px(8.0) * f32::from(heading.level.saturating_sub(1)))
+                .label_lg().truncate().cursor_pointer().text_color(colors.on_variant)
+                .when(selected, |row| row.bg(colors.container).text_color(colors.on_surface))
+                .hover(|style| style.bg(colors.container))
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    jump.update(cx, |editor, cx| editor.jump_to_heading(line, window, cx));
+                }))
+                .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        keyboard_jump.update(cx, |editor, cx| editor.jump_to_heading(line, window, cx));
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(heading.text));
+        }
+        list
+    }
+
     pub(crate) fn clear_expanded_folders(&mut self) {
         self.expanded.clear();
         self.popup = None;
+        self.outlining = false;
     }
 
     fn select_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,6 +543,13 @@ impl Render for Sidebar {
         let Some(root) = self.root.clone() else {
             return div();
         };
+        let editor = root.read(cx).editor.clone();
+        if !self.editor_observed {
+            cx.observe(&editor, |sidebar, _, cx| {
+                if sidebar.outlining { cx.notify(); }
+            }).detach();
+            self.editor_observed = true;
+        }
         let (files, folders, drafts_only, selected, draft_count, has_site) =
             root.read_with(cx, |root, _| {
                 (
@@ -518,6 +581,9 @@ impl Render for Sidebar {
             .border_color(colors.outline_variant)
             .px(px(pt::MD))
             .py(px(pt::LG))
+            .children(has_site.then(|| self.view_tabs(cx, colors)))
+            .when(has_site && self.outlining, |sidebar| sidebar.child(self.outline_view(editor, cx, colors)))
+            .when(!has_site || !self.outlining, |sidebar| sidebar
             .child(
                 div()
                     .flex()
@@ -610,7 +676,7 @@ impl Render for Sidebar {
                             )
                             .children(rows)
                     }),
-            )
+            ))
             .children(self.render_folder_popup(cx, colors))
     }
 }
