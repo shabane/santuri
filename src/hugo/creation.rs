@@ -167,7 +167,7 @@ impl ResolvedProject {
             builder.permissions(fs::Permissions::from_mode(0o666));
         }
         let mut draft = builder.tempfile_in(directory)?;
-        draft.write_all(frontmatter.serialize()?.as_bytes())?;
+        draft.write_all(frontmatter.serialize().as_bytes())?;
         draft.write_all(body.as_bytes())?;
         draft.as_file().sync_all()?;
         draft.persist_noclobber(path).map_err(|error| error.error)?;
