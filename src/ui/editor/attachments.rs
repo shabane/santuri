@@ -142,7 +142,7 @@ impl Editor {
         if inputs.is_empty() {
             return;
         }
-        let revision = self.content_rev;
+        let revision = self.document_revision();
         let task = cx.background_executor().spawn(async move {
             inputs
                 .into_iter()
@@ -152,7 +152,7 @@ impl Editor {
         cx.spawn(async move |editor, cx| {
             let staged = task.await;
             let outcome = editor.update(cx, |editor, cx| {
-                if editor.path.as_ref() != Some(&path) || editor.content_rev != revision {
+                if editor.path.as_ref() != Some(&path) || editor.document_revision() != revision {
                     return (
                         editor.root.clone(),
                         vec![

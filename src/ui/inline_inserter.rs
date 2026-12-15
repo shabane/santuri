@@ -120,8 +120,9 @@ pub fn render_inserter(
         .child(more)
 }
 
-/// Native file picker → bundle/`static` copy → `![alt](rel)` (ADR-002).
+/// Bind the picker to the document and insertion position that opened it.
 fn pick_image(editor: &Entity<Editor>, cx: &mut App) {
+    let Some(insertion) = editor.read(cx).media_insertion() else { return };
     let rx = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -136,7 +137,7 @@ fn pick_image(editor: &Entity<Editor>, cx: &mut App) {
             && let Some(picked) = paths.pop()
         {
             let _ = editor.update(cx, |editor, cx| {
-                editor.insert_image_file(picked, cx);
+                editor.insert_image_file(picked, insertion, cx);
             });
         }
         Ok::<(), std::convert::Infallible>(())

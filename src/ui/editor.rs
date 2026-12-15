@@ -154,6 +154,11 @@ pub(crate) struct DocumentRevision {
     revision: u64,
 }
 
+pub(crate) struct MediaInsertion {
+    revision: DocumentRevision,
+    position: Pos,
+}
+
 pub struct Editor {
     root: Option<Entity<Root>>,
     focus: FocusHandle,
@@ -1713,10 +1718,21 @@ impl Editor {
         Some((stem, rel))
     }
 
+    pub(crate) fn media_insertion(&self) -> Option<MediaInsertion> {
+        (self.path.is_some() && self.field == Field::Body).then(|| MediaInsertion {
+            revision: self.document_revision(),
+            position: self.cursor,
+        })
+    }
+
     /// File-picker images share the insertion path with drops and pasted images.
-    pub fn insert_image_file(&mut self, src: std::path::PathBuf, cx: &mut Context<Self>) {
-        if self.field == Field::Body {
-            self.start_media_import(vec![super::media::ImportInput::File(src)], self.cursor, cx);
+    pub(crate) fn insert_image_file(&mut self, src: std::path::PathBuf, insertion: MediaInsertion, cx: &mut Context<Self>) {
+        if self.document_revision() == insertion.revision {
+            self.start_media_import(vec![super::media::ImportInput::File(src)], insertion.position, cx);
+        } else if let Some(root) = self.root.clone() {
+            cx.defer(move |cx| root.update(cx, |root, cx| {
+                root.add_notice("Attachment import stopped because the insertion point changed.".into(), cx);
+            }));
         }
     }
 

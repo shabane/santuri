@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{Context, Entity, Focusable, KeyDownEvent, Role, Window, actions, div, prelude::*, px};
 
@@ -17,13 +17,19 @@ pub(crate) struct QuickPicker {
     scroll: gpui::ScrollHandle,
 }
 
-fn ranked_files<'a>(files: &'a [FileEntry], query: &str) -> Vec<&'a FileEntry> {
+fn project_path<'a>(file: &'a FileEntry, root: Option<&Path>) -> &'a Path {
+    root.and_then(|root| file.path.strip_prefix(root).ok())
+        .unwrap_or(&file.rel)
+}
+
+fn ranked_files<'a>(files: &'a [FileEntry], root: Option<&Path>, query: &str) -> Vec<&'a FileEntry> {
     let query = query.trim().to_lowercase();
     let mut ranked = Vec::new();
     for file in files {
         let name = file.rel.file_name().unwrap_or_default().to_string_lossy();
-        let path = file.rel.to_string_lossy();
-        let rank = [&file.title, name.as_ref(), path.as_ref()]
+        let relative = file.rel.to_string_lossy();
+        let displayed = project_path(file, root).to_string_lossy();
+        let rank = [&file.title, name.as_ref(), relative.as_ref(), displayed.as_ref()]
             .into_iter()
             .filter_map(|field| {
                 let field = field.to_lowercase();
@@ -43,7 +49,7 @@ fn ranked_files<'a>(files: &'a [FileEntry], query: &str) -> Vec<&'a FileEntry> {
         }
     }
     ranked.sort_by(|(left_rank, left), (right_rank, right)| {
-        (left_rank, &left.rel, &left.path).cmp(&(right_rank, &right.rel, &right.path))
+        (left_rank, project_path(left, root), &left.path).cmp(&(right_rank, project_path(right, root), &right.path))
     });
     ranked.into_iter().map(|(_, file)| file).collect()
 }
@@ -110,7 +116,8 @@ impl Root {
         if key == "escape" {
             self.close_quick_picker(window, cx);
         } else if matches!(key, "up" | "down" | "enter") {
-            let files = ranked_files(&self.files, picker.input.read(cx).text());
+            let root = self.site.as_ref().map(|site| site.root.as_path());
+            let files = ranked_files(&self.files, root, picker.input.read(cx).text());
             if key == "enter" {
                 if let Some(file) = files.get(picker.selected) {
                     self.pick_quick_file(file.path.clone(), window, cx);
@@ -137,7 +144,8 @@ impl Root {
         colors: Palette,
     ) -> Option<gpui::Stateful<gpui::Div>> {
         let picker = self.quick_picker.as_ref()?;
-        let files = ranked_files(&self.files, picker.input.read(cx).text());
+        let root = self.site.as_ref().map(|site| site.root.as_path());
+        let files = ranked_files(&self.files, root, picker.input.read(cx).text());
         let mut results = div()
             .id("quick-open-results")
             .max_h(px(320.0))
@@ -155,13 +163,7 @@ impl Root {
         }
         for (index, file) in files.into_iter().enumerate() {
             let path = file.path.clone();
-            let shown_path = self
-                .site
-                .as_ref()
-                .and_then(|site| file.path.strip_prefix(&site.root).ok())
-                .unwrap_or(&file.rel)
-                .display()
-                .to_string();
+            let shown_path = project_path(file, root).display().to_string();
             results = results.child(
                 div()
                     .id(("quick-open-row", index))
