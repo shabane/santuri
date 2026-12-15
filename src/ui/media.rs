@@ -217,6 +217,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_paths_resolve_from_bundle_and_site_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        let target = ImportTarget {
+            bundle: Some(bundle.clone()),
+            static_dir: dir.path().join("static"),
+            base_path: "/blog/".into(),
+        };
+        let post = bundle.join("index.md");
+        let standalone = target.static_dir.join("images/one two.png");
+        let bundled = bundle.join("تصویر.png");
+        for file in [&standalone, &bundled] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "fixture").unwrap();
+        }
+        assert_eq!(
+            resolve_local_image("/blog/images/one%20two.png", &post, &target),
+            Some(standalone)
+        );
+        assert_eq!(
+            resolve_local_image(&encode_name("تصویر.png"), &post, &target),
+            Some(bundled)
+        );
+        assert_eq!(resolve_local_image("https://x/y.png", &post, &target), None);
+    }
+
+    #[test]
     fn attachments_escape_paths_and_keep_existing_files() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("یادداشت.md");

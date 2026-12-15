@@ -12,7 +12,6 @@
 //! thematic breaks, fenced code, and standalone images.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 
 /// Inline style for a display run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1052,30 +1051,6 @@ fn image_title(text: &str) -> Option<String> {
     text[1..].strip_suffix(end).map(unescape_punctuation)
 }
 
-/// Resolve a Markdown image `src` to a local file.
-/// - `/images/x.png` → `<site>/static/images/x.png`
-/// - `rel.png` / `./rel.png` → `<post_dir>/rel.png`
-/// - `http(s)://…`, `data:…`, `#…` → None (remote/anchor, no local file)
-pub fn resolve_image_path(src: &str, post_path: &Path, site_root: &Path) -> Option<PathBuf> {
-    let s = src.split(['?', '#']).next().unwrap_or(src);
-    let s = s.trim();
-    if s.is_empty()
-        || s.starts_with("http://")
-        || s.starts_with("https://")
-        || s.starts_with("data:")
-        || s.starts_with('#')
-    {
-        return None;
-    }
-    let s = s.strip_prefix('<').and_then(|r| r.strip_suffix('>')).unwrap_or(s);
-    if let Some(abs) = s.strip_prefix('/') {
-        Some(site_root.join("static").join(abs))
-    } else {
-        let dir = post_path.parent().unwrap_or(Path::new("."));
-        Some(dir.join(s.trim_start_matches("./")))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,21 +1149,6 @@ mod tests {
         let f = parse_fence("```bash").unwrap();
         assert_eq!((f.marker, f.len, f.lang.as_str()), ('`', 3, "bash"));
         assert_eq!(parse_fence("~~~~").unwrap().lang, "");
-    }
-
-    #[test]
-    fn image_path_resolves() {
-        let post = Path::new("/site/content/posts/a.md");
-        let site = Path::new("/site");
-        assert_eq!(
-            resolve_image_path("/images/x.png", post, site),
-            Some(PathBuf::from("/site/static/images/x.png"))
-        );
-        assert_eq!(
-            resolve_image_path("x.png", post, site),
-            Some(PathBuf::from("/site/content/posts/x.png"))
-        );
-        assert_eq!(resolve_image_path("https://x/y.png", post, site), None);
     }
 
     #[test]

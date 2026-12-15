@@ -1377,6 +1377,7 @@ fn main() {
             let start = start.clone();
             cx.open_window(
                 WindowOptions {
+                    app_id: Some("santuri".into()),
                     window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                         None,
                         size(px(1280.0), px(800.0)),
