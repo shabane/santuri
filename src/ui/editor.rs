@@ -138,7 +138,7 @@ type SaveResult = Result<(), String>;
 
 struct SaveWrite {
     revision: u64,
-    worker: JoinHandle<std::io::Result<DiskSnapshot>>,
+    worker: JoinHandle<std::io::Result<(DiskSnapshot, Instant)>>,
     _completion: Task<()>,
 }
 
@@ -192,6 +192,7 @@ pub struct Editor {
     save_timer: Option<Task<()>>,
     save_write: Option<SaveWrite>,
     save_waiters: Vec<(u64, oneshot::Sender<SaveResult>)>,
+    last_save_started: Option<Instant>,
     focus_needed: bool,
     /// Show raw markdown markers instead of hiding them.
     show_markdown: bool,
@@ -260,6 +261,7 @@ impl Editor {
             save_timer: None,
             save_write: None,
             save_waiters: Vec::new(),
+            last_save_started: None,
             focus_needed: false,
             show_markdown: false,
             inserter_open: false,
@@ -330,6 +332,7 @@ impl Editor {
         self.conflict = None;
         self.copied_revision = None;
         self.save_waiters.clear();
+        self.last_save_started = None;
         self.focus_needed = true;
         self.history.clear();
         self.h_idx = 0;
@@ -1860,7 +1863,8 @@ impl Editor {
         let worker = thread::Builder::new()
             .name("santuri-save".into())
             .spawn(move || {
-                let result = doc.save().map(|()| doc.disk);
+                let started = Instant::now();
+                let result = doc.save().map(|()| (doc.disk, started));
                 let _ = signal.send(());
                 result
             })
@@ -1906,8 +1910,9 @@ impl Editor {
             return Ok(());
         };
         let result = match write.worker.join() {
-            Ok(Ok(disk)) => {
+            Ok(Ok((disk, started))) => {
                 self.disk = disk;
+                self.last_save_started = Some(started);
                 self.dirty = self.revision != write.revision;
                 self.save_error = None;
                 Ok(())
@@ -1964,6 +1969,10 @@ impl Editor {
                 });
             });
         }
+    }
+
+    pub(crate) fn last_save_started(&self) -> Option<Instant> {
+        self.last_save_started
     }
 
     pub(crate) fn flush_async(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<SaveResult> {

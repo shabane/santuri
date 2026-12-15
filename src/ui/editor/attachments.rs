@@ -35,8 +35,8 @@ impl Editor {
             bundle: is_bundle
                 .then(|| post.parent().map(PathBuf::from))
                 .flatten(),
-            static_dir: root.root.join("static"),
-            base_path: "/".to_string(),
+            static_dir: root.static_dir.clone(),
+            base_path: root.base_path.clone(),
         })
     }
 

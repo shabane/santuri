@@ -1,11 +1,12 @@
 //! Create Hugo drafts from archetypes or a local static template.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use super::frontmatter::{Frontmatter, split_raw};
+use super::document::DiskSnapshot;
+use super::frontmatter::Frontmatter;
 use super::project::{ResolvedProject, path_for_entry};
 use super::{OpenDoc, command_diagnostic, development_command};
 
@@ -118,8 +119,9 @@ impl ResolvedProject {
             let mut doc = OpenDoc::load(&path)
                 .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
             if doc.fm.get_bool("draft") != Some(true) {
-                doc.fm.set_bool("draft", true);
-                doc.save()
+                doc.fm
+                    .set_bool("draft", true)
+                    .and_then(|()| doc.save())
                     .map_err(|error| format!("Could not set the draft flag: {error}"))?;
             }
             Ok(Some(doc))
@@ -139,39 +141,27 @@ impl ResolvedProject {
     fn write_local_draft(&self, path: &Path, fallback_title: &str) -> io::Result<()> {
         let template = fs::read_to_string(self.archetype_dir.join("default.md")).ok();
         let static_template = template.as_deref().filter(|text| !text.contains("{{"));
-        let (mut frontmatter, body) = static_template
-            .and_then(|text| {
-                let (format, source, body) = split_raw(text);
-                match format {
-                    Some(format) => Some((Frontmatter::parse(format, source).ok()?, body)),
-                    None => Some((Frontmatter::empty_toml(), body)),
-                }
-            })
+        let (mut fm, body) = static_template
+            .and_then(|text| Frontmatter::from_file(text).ok())
             .unwrap_or_else(|| (Frontmatter::empty_toml(), ""));
-        if frontmatter.get_str("title").is_none() {
+        if fm.get_str("title").is_none() {
             let title = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .filter(|_| path.file_name().is_some_and(|name| name != "index.md"))
                 .unwrap_or(fallback_title);
-            frontmatter.set_str("title", title);
+            fm.set_str("title", title)?;
         }
-        frontmatter.set_bool("draft", true);
+        fm.set_bool("draft", true)?;
 
-        let directory = path.parent().expect("new draft has a parent");
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".santuri-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o666));
+        OpenDoc {
+            path: path.to_path_buf(),
+            title: OpenDoc::display_title(path, &fm),
+            fm,
+            body: body.to_owned(),
+            disk: DiskSnapshot::Missing,
         }
-        let mut draft = builder.tempfile_in(directory)?;
-        draft.write_all(frontmatter.serialize().as_bytes())?;
-        draft.write_all(body.as_bytes())?;
-        draft.as_file().sync_all()?;
-        draft.persist_noclobber(path).map_err(|error| error.error)?;
-        Ok(())
+        .save()
     }
 }
 

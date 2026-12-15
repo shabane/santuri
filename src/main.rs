@@ -10,11 +10,12 @@ mod hugo;
 mod theme;
 mod ui;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, Entity, IntoElement, KeyBinding, PathPromptOptions,
@@ -24,7 +25,8 @@ use gpui::{
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use hugo::{
-    FileEntry, HugoProject, HugoServer, OpenDoc, detect_project, open_browser, scan_content,
+    ContentRoot, FileEntry, HugoServer, NewEntryKind, OpenDoc, PreviewCheckpoint, ResolvedProject,
+    open_browser, resolve_project, scan_content_root,
 };
 use theme::{color::Palette, pt, radius, r#type::TextTokens};
 use ui::{
@@ -58,9 +60,10 @@ actions!(
 /// Shared application state (ADR-002). Children read via `read_with`,
 /// mutate via `update`.
 pub struct Root {
-    site: Option<HugoProject>,
+    site: Option<ResolvedProject>,
     files: Vec<FileEntry>,
-    folders: Vec<PathBuf>,
+    pub(crate) files_revision: u64,
+    folders: Vec<Vec<PathBuf>>,
     drafts_only: bool,
     quick_picker: Option<ui::quick_open::QuickPicker>,
     selected: Option<PathBuf>,
@@ -72,29 +75,66 @@ pub struct Root {
     editor: Entity<Editor>,
     drawer: Entity<SettingsDrawer>,
     preview: Option<Preview>,
-    preview_save: Option<Task<()>>,
+    preview_request: Option<PreviewRequest>,
+    preview_task: Option<Task<()>>,
+    preview_error: Option<String>,
+    #[cfg(test)]
+    preview_launches: Option<Vec<String>>,
+    source_writes: HashMap<PathBuf, Instant>,
     recovery_copy: Option<Task<()>>,
     recovery_reload: Option<Task<()>>,
     pending_leave: Option<LeaveRequest>,
     pending_preview_cleanup: Vec<mpsc::Receiver<()>>,
     project_picker: Option<Task<()>>,
+    project_load: Option<Task<()>>,
+    create_task: Option<Task<()>>,
     content_watch: Option<(RecommendedWatcher, Task<()>)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NewEntryKind {
-    File,
-    Folder,
+struct ProjectContent {
+    files: Vec<FileEntry>,
+    folders: Vec<Vec<PathBuf>>,
+}
+
+impl ProjectContent {
+    fn scan(site: &ResolvedProject) -> Self {
+        let mut files = Vec::new();
+        let mut folders = Vec::new();
+        for root in &site.content_roots {
+            let (mut entries, mut directories) = scan_content_root(root);
+            // A nested configured root belongs to its own tree.
+            entries.retain(|file| {
+                site.content_root_for(&file.path)
+                    .is_some_and(|owner| owner.path == root.path)
+            });
+            directories.retain(|folder| {
+                site.content_root_for(&root.path.join(folder))
+                    .is_some_and(|owner| owner.path == root.path)
+            });
+            files.extend(entries);
+            folders.push(directories);
+        }
+        Self { files, folders }
+    }
+}
+
+struct LoadedProject {
+    site: ResolvedProject,
+    content: ProjectContent,
+    preferred: Option<PathBuf>,
+}
+
+struct CreateRequest {
+    root: PathBuf,
+    folder: PathBuf,
+    name: String,
+    kind: NewEntryKind,
 }
 
 enum LeaveAction {
     Open(PathBuf),
-    Project(HugoProject),
-    Create {
-        path: PathBuf,
-        site_root: PathBuf,
-        name: String,
-    },
+    Project(LoadedProject),
+    Create(CreateRequest),
     Close,
 }
 
@@ -105,6 +145,8 @@ struct LeaveRequest {
 
 struct Preview {
     cancelled: Arc<AtomicBool>,
+    started: Instant,
+    static_dir_present: bool,
     server: Option<HugoServer>,
     _task: Task<()>,
 }
@@ -113,6 +155,22 @@ impl Drop for Preview {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
+}
+
+struct PreviewRequest {
+    cancelled: Arc<AtomicBool>,
+    page: Option<PreviewPage>,
+}
+
+impl Drop for PreviewRequest {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+struct PreviewPage {
+    source: Option<PathBuf>,
+    written: Option<Instant>,
 }
 
 /// A user-facing notice (error toast). Rendered as a dismissible banner
@@ -124,16 +182,20 @@ pub struct Notice {
 
 impl Root {
     fn new(
-        site: Option<HugoProject>,
+        site: Option<ResolvedProject>,
         top_bar: Entity<TopBar>,
         sidebar: Entity<Sidebar>,
         editor: Entity<Editor>,
         drawer: Entity<SettingsDrawer>,
     ) -> Self {
-        let (files, folders) = site.as_ref().map(scan_content).unwrap_or_default();
+        let content = site.as_ref().map(ProjectContent::scan);
+        let (files, folders) = content
+            .map(|content| (content.files, content.folders))
+            .unwrap_or_default();
         Self {
             site,
             files,
+            files_revision: 0,
             folders,
             drafts_only: false,
             quick_picker: None,
@@ -146,12 +208,19 @@ impl Root {
             editor,
             drawer,
             preview: None,
-            preview_save: None,
+            preview_request: None,
+            preview_task: None,
+            preview_error: None,
+            #[cfg(test)]
+            preview_launches: None,
+            source_writes: HashMap::new(),
             recovery_copy: None,
             recovery_reload: None,
             pending_leave: None,
             pending_preview_cleanup: Vec::new(),
             project_picker: None,
+            project_load: None,
+            create_task: None,
             content_watch: None,
         }
     }
@@ -199,32 +268,60 @@ impl Root {
 
     fn stop_project_tasks(&mut self) {
         self.project_picker = None;
+        self.project_load = None;
+        self.create_task = None;
         self.content_watch = None;
+        self.cancel_page_preview();
         self.preview = None;
-        self.preview_save = None;
+    }
+
+    fn cancel_page_preview(&mut self) {
+        self.preview_request = None;
+        self.preview_task = None;
+        self.preview_error = None;
     }
 
     fn watch_content(&mut self, cx: &mut Context<Self>) {
-        let Some(dir) = self.site.as_ref().map(|site| site.content_dir.clone()) else {
+        let Some(site) = &self.site else {
             return;
         };
+        let directories: Vec<_> = site
+            .content_roots
+            .iter()
+            .map(|root| root.path.clone())
+            .collect();
         let (tx, rx) = mpsc::sync_channel(1);
-        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-            if result.is_ok_and(|event| !event.kind.is_access()) {
-                let _ = tx.try_send(());
+        let mut watcher =
+            match notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+                if result.is_ok_and(|event| !event.kind.is_access()) {
+                    let _ = tx.try_send(());
+                }
+            }) {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    self.add_notice(
+                        format!("Could not watch the Hugo content directories: {error}"),
+                        cx,
+                    );
+                    return;
+                }
+            };
+        for directory in directories {
+            if !directory.is_dir() {
+                self.add_notice(
+                    format!(
+                        "Hugo content directory not found at {}.",
+                        directory.display()
+                    ),
+                    cx,
+                );
+            } else if let Err(error) = watcher.watch(&directory, RecursiveMode::Recursive) {
+                self.add_notice(
+                    format!("Could not watch {}: {error}", directory.display()),
+                    cx,
+                );
             }
-        })
-        .and_then(|mut watcher| {
-            watcher.watch(&dir, RecursiveMode::Recursive)?;
-            Ok(watcher)
-        });
-        let watcher = match watcher {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                self.add_notice(format!("Could not watch {}: {error}", dir.display()), cx);
-                return;
-            }
-        };
+        }
         let task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -252,28 +349,29 @@ impl Root {
             .unwrap_or_default()
     }
 
-    /// `content/posts/` style label for the selected file.
     fn doc_dir_label(&self) -> String {
-        match (&self.site, &self.selected) {
-            (Some(site), Some(sel)) => sel
-                .strip_prefix(&site.content_dir)
-                .ok()
-                .and_then(|rel| rel.parent())
-                .map(|p| {
-                    let s = p.to_string_lossy().replace('\\', "/");
-                    if s.is_empty() {
-                        "content/".to_string()
-                    } else {
-                        format!("content/{s}/")
-                    }
-                })
-                .unwrap_or_else(|| "content/".to_string()),
-            _ => "content/".to_string(),
-        }
+        let Some(site) = &self.site else {
+            return String::new();
+        };
+        let directory = self
+            .selected
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| site.content_roots.first().map(|root| root.path.as_path()));
+        directory.map_or_else(String::new, |path| {
+            let relative = path.strip_prefix(&site.root).unwrap_or(path);
+            format!("{}/", relative.display())
+        })
     }
 
-    pub fn site_ref(&self) -> Option<&HugoProject> {
+    pub fn site_ref(&self) -> Option<&ResolvedProject> {
         self.site.as_ref()
+    }
+
+    fn root_files<'a>(&'a self, root: &'a ContentRoot) -> impl Iterator<Item = &'a FileEntry> {
+        self.files.iter().filter(|file| {
+            (!self.drafts_only || file.draft) && root.path.join(&file.rel) == file.path
+        })
     }
 
     pub fn sidebar_visible(&self) -> bool {
@@ -289,14 +387,6 @@ impl Root {
             return "No site".to_string();
         }
         self.editor.read(cx).status_text()
-    }
-
-    fn visible_files(&self) -> Vec<FileEntry> {
-        self.files
-            .iter()
-            .filter(|f| !self.drafts_only || f.draft)
-            .cloned()
-            .collect()
     }
 
     // ----- mutations (called from child event handlers) -----
@@ -334,36 +424,82 @@ impl Root {
     }
 
     fn open_project(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(site) = detect_project(path) else {
-            self.add_notice(format!("No Hugo project found in {}.", path.display()), cx);
-            return;
-        };
-        if self
-            .site
-            .as_ref()
-            .is_some_and(|current| current.root == site.root)
-        {
-            return;
-        }
-        if self.can_leave(LeaveAction::Project(site.clone()), cx) {
-            self.activate_project(site, cx);
-        }
+        self.lookup_project(path, true, cx);
     }
 
-    fn activate_project(&mut self, site: HugoProject, cx: &mut Context<Self>) {
+    fn lookup_project(&mut self, path: &Path, report_missing: bool, cx: &mut Context<Self>) {
+        self.cancel_page_preview();
+        let path = path.to_path_buf();
+        let worker_path = path.clone();
+        let worker = cx.background_executor().spawn(async move {
+            resolve_project(&worker_path).map(|site| {
+                site.map(|site| {
+                    let content = ProjectContent::scan(&site);
+                    let preferred = worker_path
+                        .canonicalize()
+                        .ok()
+                        .filter(|path| content.files.iter().any(|file| &file.path == path));
+                    LoadedProject {
+                        site,
+                        content,
+                        preferred,
+                    }
+                })
+            })
+        });
+        self.project_load = Some(cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |root, cx| {
+                root.project_load = None;
+                match result {
+                    Ok(Some(project)) => {
+                        if root
+                            .site
+                            .as_ref()
+                            .is_some_and(|site| site.root == project.site.root)
+                        {
+                            return;
+                        }
+                        if let Some(LeaveAction::Project(project)) =
+                            root.guard_leave(LeaveAction::Project(project), cx)
+                        {
+                            root.activate_project(project, cx);
+                        }
+                    }
+                    Ok(None) if report_missing => {
+                        root.add_notice(
+                            format!("No Hugo project found in {}.", path.display()),
+                            cx,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => root.add_notice(error, cx),
+                }
+            });
+        }));
+    }
+
+    fn activate_project(&mut self, project: LoadedProject, cx: &mut Context<Self>) {
         self.stop_project_tasks();
+        self.source_writes.clear();
+        let LoadedProject {
+            site,
+            content,
+            preferred,
+        } = project;
         self.site = Some(site);
         self.selected = None;
         self.drafts_only = false;
+        self.quick_picker = None;
         self.drawer_open = false;
         self.sidebar_visible = true;
         self.notices.clear();
         self.sidebar
             .update(cx, |sidebar, _| sidebar.clear_expanded_folders());
-        self.refresh_files();
+        self.set_files(content);
         self.editor.update(cx, Editor::clear_document);
-        if let Some(first) = self.files.first() {
-            self.load_document(first.path.clone(), cx);
+        if let Some(path) = preferred.or_else(|| self.files.first().map(|file| file.path.clone())) {
+            self.load_document(path, cx);
         }
         self.watch_content(cx);
         cx.notify();
@@ -416,20 +552,29 @@ impl Root {
             .is_some_and(|preview| preview.server.is_none())
     }
 
-    /// Eye icon: start `hugo server -D` on first click, then open the
-    /// live URL in the system browser (ADR-003). Start failures surface
-    /// as a dismissible notice instead of failing silently.
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview_save = None;
-        let requested = self.editor.read(cx).document_revision();
+        self.cancel_page_preview();
+        if self.site.is_none() {
+            self.add_notice("Open a Hugo project to start Live Preview.".into(), cx);
+            return;
+        }
+        let document = self.editor.read(cx).document_revision().document;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request_token = cancelled.clone();
         let save = self.editor.update(cx, Editor::flush_async);
-        self.preview_save = Some(cx.spawn(async move |this, cx| {
+        self.preview_request = Some(PreviewRequest {
+            cancelled,
+            page: None,
+        });
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
             let result = save.await;
             let _ = this.update(cx, |root, cx| {
-                root.preview_save = None;
-                if root.editor.read(cx).document_revision().document != requested.document {
+                if request_token.load(Ordering::Relaxed)
+                    || root.editor.read(cx).document_revision().document != document
+                {
                     return;
                 }
+                root.preview_task = None;
                 match result {
                     Ok(Ok(())) => root.preview_after_save(cx),
                     Ok(Err(error)) => root.report_save_error(error, cx),
@@ -437,23 +582,55 @@ impl Root {
                 }
             });
         }));
+        cx.notify();
     }
 
     fn preview_after_save(&mut self, cx: &mut Context<Self>) {
-        if self.preview_starting() {
-            return;
-        }
-        if self.check_preview(cx)
-            && let Some(preview) = &self.preview
-            && let Some(server) = &preview.server
-        {
-            Self::open_preview_url(server.url.clone(), preview.cancelled.clone(), cx);
-            return;
-        }
-        let Some(site_root) = self.site.as_ref().map(|site| site.root.clone()) else {
-            self.add_notice("Open a Hugo project to start Live Preview.".into(), cx);
+        let written = self.editor.read(cx).last_save_started().or_else(|| {
+            self.selected
+                .as_ref()
+                .and_then(|path| self.source_writes.get(path).copied())
+        });
+        let Some(request) = self.preview_request.as_mut() else {
             return;
         };
+        request.page = Some(PreviewPage {
+            source: self.selected.clone(),
+            written,
+        });
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| !preview.static_dir_present)
+            && self
+                .site
+                .as_ref()
+                .is_some_and(|site| site.static_dir.is_dir())
+        {
+            // Hugo only watches the static directories that existed at startup.
+            self.preview = None;
+        }
+        if self.check_preview(cx) {
+            self.open_pending_preview(cx);
+        } else if !self.preview_starting()
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| written.is_some_and(|write| write >= preview.started))
+        {
+            // A new save requested during startup needs a build that starts after the write.
+            self.preview = None;
+            self.start_preview_server(cx);
+        }
+    }
+
+    fn start_preview_server(&mut self, cx: &mut Context<Self>) {
+        let Some(site) = self.site.as_ref() else {
+            return;
+        };
+        let site_root = site.root.clone();
+        let static_dir_present = site.static_dir.is_dir();
+        let started = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(false));
         let task_token = cancelled.clone();
         self.pending_preview_cleanup
@@ -479,13 +656,12 @@ impl Root {
                 }
                 match result {
                     Ok(server) => {
-                        let url = server.url.clone();
                         let Some(preview) = root.preview.as_mut() else {
                             return false;
                         };
                         preview.server = Some(server);
                         cx.notify();
-                        Self::open_preview_url(url, task_token.clone(), cx);
+                        root.open_pending_preview(cx);
                         true
                     }
                     Err(error) => {
@@ -510,10 +686,118 @@ impl Root {
         });
         self.preview = Some(Preview {
             cancelled,
+            started,
+            static_dir_present,
             server: None,
             _task: task,
         });
         cx.notify();
+    }
+
+    fn open_pending_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        let Some(server) = preview.server.as_ref() else {
+            return;
+        };
+        let Some(request) = &mut self.preview_request else {
+            return;
+        };
+        let Some(page) = request.page.take() else {
+            return;
+        };
+        let cancelled = request.cancelled.clone();
+        let Some(source) = page.source else {
+            self.open_preview_url(server.url.clone(), cancelled, cx);
+            return;
+        };
+        let checkpoint = page
+            .written
+            .filter(|written| *written >= preview.started)
+            .map(PreviewCheckpoint::before_write);
+        let locator = server.page_preview();
+        let worker_token = cancelled.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { locator.resolve_page(&source, checkpoint, &worker_token) });
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |root, cx| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                root.preview_task = None;
+                match result {
+                    Ok(url) => root.open_preview_url(url, cancelled, cx),
+                    Err(error) => {
+                        root.preview_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn open_site_preview(&mut self, cx: &mut Context<Self>) {
+        self.cancel_page_preview();
+        if self.check_preview(cx)
+            && let Some(preview) = &self.preview
+            && let Some(server) = &preview.server
+        {
+            self.open_preview_url(server.url.clone(), preview.cancelled.clone(), cx);
+        }
+        cx.notify();
+    }
+
+    fn render_preview_error(
+        &self,
+        cx: &mut Context<Self>,
+        colors: Palette,
+    ) -> Option<gpui::Stateful<Div>> {
+        let message = self.preview_error.as_ref()?;
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Button)
+                .flex_shrink_0()
+                .rounded(px(radius::SM))
+                .px(px(pt::SM))
+                .py(px(pt::XS))
+                .label_sm()
+                .text_color(colors.on_variant)
+                .cursor_pointer()
+                .hover(|style| style.bg(colors.surface))
+                .child(label)
+        };
+        Some(
+            div()
+                .id("preview-error")
+                .role(Role::Alert)
+                .mx(px(pt::LG))
+                .mt(px(pt::SM))
+                .rounded(px(radius::DEFAULT))
+                .bg(colors.container)
+                .px(px(pt::MD))
+                .py(px(pt::SM))
+                .flex()
+                .items_start()
+                .gap(px(pt::SM))
+                .child(div().flex_1().min_w_0().label_lg().child(message.clone()))
+                .children(self.server_running().then(|| {
+                    button("open-site-preview", "Open Site Preview")
+                        .on_click(cx.listener(|root, _, _, cx| root.open_site_preview(cx)))
+                }))
+                .child(
+                    button("dismiss-preview-error", "Dismiss").on_click(cx.listener(
+                        |root, _, _, cx| {
+                            root.preview_error = None;
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
     }
 
     fn check_preview(&mut self, cx: &mut Context<Self>) -> bool {
@@ -535,7 +819,19 @@ impl Root {
         }
     }
 
-    fn open_preview_url(url: String, cancelled: Arc<AtomicBool>, cx: &mut Context<Self>) {
+    fn open_preview_url(
+        &mut self,
+        url: String,
+        cancelled: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if let Some(launches) = &mut self.preview_launches {
+            if !cancelled.load(Ordering::Relaxed) {
+                launches.push(url);
+            }
+            return;
+        }
         let worker_token = cancelled.clone();
         let opening = cx.background_executor().spawn(async move {
             if worker_token.load(Ordering::Relaxed) {
@@ -553,9 +849,15 @@ impl Root {
         .detach();
     }
 
+    fn set_files(&mut self, content: ProjectContent) {
+        self.files = content.files;
+        self.folders = content.folders;
+        self.files_revision = self.files_revision.wrapping_add(1);
+    }
+
     fn refresh_files(&mut self) {
         if let Some(site) = &self.site {
-            (self.files, self.folders) = scan_content(site);
+            self.set_files(ProjectContent::scan(site));
         }
     }
 
@@ -575,7 +877,7 @@ impl Root {
         cx.notify();
     }
 
-    fn can_leave(&mut self, action: LeaveAction, cx: &mut Context<Self>) -> bool {
+    fn guard_leave(&mut self, action: LeaveAction, cx: &mut Context<Self>) -> Option<LeaveAction> {
         if let Err(message) = self.save_pending(cx) {
             let editor = self.editor.read(cx);
             if editor.conflict().is_some() {
@@ -587,9 +889,13 @@ impl Root {
             } else {
                 self.report_save_error(message, cx);
             }
-            return false;
+            return None;
         }
-        true
+        Some(action)
+    }
+
+    fn can_leave(&mut self, action: LeaveAction, cx: &mut Context<Self>) -> bool {
+        self.guard_leave(action, cx).is_some()
     }
 
     /// Open a file through the same save guard as project switching and close.
@@ -612,9 +918,14 @@ impl Root {
     }
 
     fn set_document(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
+        if let (Some(path), Some(written)) =
+            (&self.selected, self.editor.read(cx).last_save_started())
+        {
+            self.source_writes.insert(path.clone(), written);
+        }
         self.selected = Some(doc.path.clone());
         self.pending_leave = None;
-        self.preview_save = None;
+        self.cancel_page_preview();
         self.editor.update(cx, |editor, cx| editor.open(doc, cx));
         cx.notify();
     }
@@ -639,68 +950,94 @@ impl Root {
         }
     }
 
+    fn new_entry_path(
+        &self,
+        root: &Path,
+        folder: &Path,
+        name: &str,
+        kind: NewEntryKind,
+    ) -> Result<PathBuf, String> {
+        self.site
+            .as_ref()
+            .ok_or("Open a Hugo project first.")?
+            .new_entry_path(root, folder, name, kind)
+            .map_err(|error| error.to_string())
+    }
+
     fn create_entry(
         &mut self,
+        root: &Path,
         folder: &Path,
         name: &str,
         kind: NewEntryKind,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let site = self.site.as_ref().ok_or("Open a Hugo project first.")?;
-        let site_root = site.root.clone();
-        let name = name.trim();
-        let mut path = site
-            .path_for_new_entry(folder, name)
-            .map_err(|error| error.to_string())?;
-        let create_error = |error| format!("Could not create {name}: {error}");
-        match kind {
-            NewEntryKind::Folder => std::fs::create_dir(&path).map_err(create_error)?,
-            NewEntryKind::File => {
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-                {
-                    path.set_extension("md");
-                } else {
-                    path.set_file_name(format!("{name}.md"));
+        if self.create_task.is_some() {
+            return Err("Wait for the current creation to finish.".into());
+        }
+        self.new_entry_path(root, folder, name, kind)?;
+        let request = CreateRequest {
+            root: root.into(),
+            folder: folder.into(),
+            name: name.into(),
+            kind,
+        };
+        if kind != NewEntryKind::Folder {
+            if let Err(message) = self.save_pending(cx) {
+                let editor = self.editor.read(cx);
+                if editor.conflict().is_some() {
+                    self.pending_leave = Some(LeaveRequest {
+                        action: LeaveAction::Create(request),
+                        revision: editor.document_revision(),
+                    });
+                    cx.notify();
+                    return Ok(());
                 }
-                if let Err(message) = self.save_pending(cx) {
-                    let editor = self.editor.read(cx);
-                    if editor.conflict().is_some() {
-                        self.pending_leave = Some(LeaveRequest {
-                            action: LeaveAction::Create {
-                                path,
-                                site_root,
-                                name: name.into(),
-                            },
-                            revision: editor.document_revision(),
-                        });
-                        cx.notify();
-                        return Ok(());
-                    }
-                    return Err(message);
-                }
-                self.create_post(&path, &site_root, name, cx)?;
+                return Err(message);
             }
         }
-        self.refresh_files();
-        cx.notify();
+        self.create_in_project(request, false, cx);
         Ok(())
     }
 
-    fn create_post(
+    fn create_in_project(
         &mut self,
-        path: &Path,
-        site_root: &Path,
-        name: &str,
+        request: CreateRequest,
+        discard_confirmed: bool,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let title = path.file_stem().unwrap_or_default().to_string_lossy();
-        let create_error = |error| format!("Could not create {name}: {error}");
-        let mut doc = OpenDoc::blank(path, site_root, &title).map_err(create_error)?;
-        doc.save().map_err(create_error)?;
-        self.set_document(doc, cx);
-        Ok(())
+    ) {
+        let Some(site) = self.site.clone() else {
+            return;
+        };
+        let revision = self.editor.read(cx).document_revision();
+        let worker = cx.background_executor().spawn(async move {
+            let written = Instant::now();
+            let result =
+                site.create_entry(&request.root, &request.folder, &request.name, request.kind);
+            (result, written)
+        });
+        self.create_task = Some(cx.spawn(async move |this, cx| {
+            let (result, written) = worker.await;
+            let _ = this.update(cx, |root, cx| {
+                root.create_task = None;
+                root.refresh_files();
+                match result {
+                    Ok(Some(doc)) => {
+                        root.source_writes.insert(doc.path.clone(), written);
+                        let current = root.editor.read(cx).document_revision();
+                        if revision.document == current.document
+                            && ((discard_confirmed && current == revision)
+                                || root.can_leave(LeaveAction::Open(doc.path.clone()), cx))
+                        {
+                            root.set_document(doc, cx);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => root.add_notice(error, cx),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn save_recovery_copy(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -828,15 +1165,8 @@ impl Root {
         }
         match request.action {
             LeaveAction::Open(path) => self.load_document(path, cx),
-            LeaveAction::Project(site) => self.activate_project(site, cx),
-            LeaveAction::Create {
-                path,
-                site_root,
-                name,
-            } => match self.create_post(&path, &site_root, &name, cx) {
-                Ok(()) => self.refresh_files(),
-                Err(error) => self.add_notice(error, cx),
-            },
+            LeaveAction::Project(project) => self.activate_project(project, cx),
+            LeaveAction::Create(request) => self.create_in_project(request, true, cx),
             LeaveAction::Close => {
                 self.stop_project_tasks();
                 window.remove_window();
@@ -951,6 +1281,7 @@ impl Render for Root {
                     .flex_col()
                     .child(self.top_bar.clone())
                     .children(crate::ui::notice::render_notices(self, cx, colors))
+                    .children(self.render_preview_error(cx, colors))
                     .children(self.render_conflict(cx, colors))
                     .children(self.selected.as_deref().and_then(|path| {
                         let project_root = self.site.as_ref().map(|site| site.root.as_path());
@@ -1022,58 +1353,55 @@ fn main() {
     } else {
         start
     };
-    let site = detect_project(&start);
 
     let platform = gpui_platform::current_platform(false);
     let italic = ui::italic::ItalicGlyphs::new(platform.text_system());
     gpui::Application::with_platform(platform)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-        cx.set_global(italic);
-        if let Err(err) = theme::register_fonts(cx) {
-            eprintln!("Could not register editor fonts: {err}");
-        }
-        let site = site.clone();
-        bind_shortcuts(cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1280.0), px(800.0)),
-                    cx,
-                ))),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let editor = cx.new(Editor::new);
-                let sidebar = cx.new(|_| Sidebar::new());
-                let top_bar = cx.new(|_| TopBar::new());
-                let drawer = cx.new(|_| SettingsDrawer::new());
-                let root = cx.new(|_| {
-                    Root::new(
-                        site,
-                        top_bar.clone(),
-                        sidebar.clone(),
-                        editor.clone(),
-                        drawer,
-                    )
-                });
-                root.update(cx, |root, cx| {
-                    root.after_build(window, cx);
-                    if let Some(file) = root.files.first() {
-                        root.load_document(file.path.clone(), cx);
-                    }
-                });
-                let sidebar_keys = root.clone();
-                cx.on_action(move |_: &ToggleSidebar, cx: &mut App| {
-                    sidebar_keys.update(cx, |root, cx| root.toggle_sidebar(cx));
-                });
-                root
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+            cx.set_global(italic);
+            if let Err(err) = theme::register_fonts(cx) {
+                eprintln!("Could not register editor fonts: {err}");
+            }
+            bind_shortcuts(cx);
+            let start = start.clone();
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1280.0), px(800.0)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let editor = cx.new(Editor::new);
+                    let sidebar = cx.new(|_| Sidebar::new());
+                    let top_bar = cx.new(|_| TopBar::new());
+                    let drawer = cx.new(|_| SettingsDrawer::new());
+                    let root = cx.new(|_| {
+                        Root::new(
+                            None,
+                            top_bar.clone(),
+                            sidebar.clone(),
+                            editor.clone(),
+                            drawer,
+                        )
+                    });
+                    root.update(cx, |root, cx| {
+                        root.after_build(window, cx);
+                        root.lookup_project(&start, false, cx);
+                    });
+                    let sidebar_keys = root.clone();
+                    cx.on_action(move |_: &ToggleSidebar, cx: &mut App| {
+                        sidebar_keys.update(cx, |root, cx| root.toggle_sidebar(cx));
+                    });
+                    root
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }
 
 #[cfg(test)]
@@ -1091,8 +1419,9 @@ mod tests {
     impl PostFixture {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("santuri-{name}-{}", std::process::id()));
+            fs::create_dir_all(dir.join("content/posts")).unwrap();
+            let dir = dir.canonicalize().unwrap();
             let posts = dir.join("content/posts");
-            fs::create_dir_all(&posts).unwrap();
             fs::write(dir.join("hugo.toml"), "title = \"Test site\"\n").unwrap();
             let first = posts.join("first.md");
             let second = posts.join("second.md");
@@ -1115,12 +1444,8 @@ mod tests {
             })
         }
 
-        fn site(&self) -> HugoProject {
-            HugoProject {
-                root: self.dir.clone(),
-                theme: "Default".to_string(),
-                content_dir: self.dir.join("content"),
-            }
+        fn site(&self) -> ResolvedProject {
+            resolve_project(&self.dir).unwrap().unwrap()
         }
 
         fn block_save(&self) {
@@ -1171,19 +1496,32 @@ mod tests {
         let fixture = PostFixture::new("open-file-breadcrumb");
         let nested = fixture.dir.join("content/posts/2026/note.md");
         fs::create_dir_all(nested.parent().unwrap()).unwrap();
-        fs::write(&nested, "+++\ntitle = \"A different display title\"\n+++\nBody").unwrap();
+        fs::write(
+            &nested,
+            "+++\ntitle = \"A different display title\"\n+++\nBody",
+        )
+        .unwrap();
         let window = fixture.open(cx);
         let mut view = VisualTestContext::from_window(window.into(), cx);
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             root.update(cx, |root, cx| {
                 root.open_project(&fixture.dir, cx);
-                root.open_file(fixture.first.clone(), window, cx);
+            });
+        });
+        view.run_until_parked();
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.open_file(fixture.first.clone(), window, cx)
             });
         });
         view.run_until_parked();
 
-        assert!(view.debug_bounds("breadcrumb:content/posts/first.md").is_some());
+        assert!(
+            view.debug_bounds("breadcrumb:content/posts/first.md")
+                .is_some()
+        );
 
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
@@ -1194,8 +1532,14 @@ mod tests {
         });
         view.run_until_parked();
 
-        assert!(view.debug_bounds("breadcrumb:content/posts/2026/note.md").is_some());
-        assert!(view.debug_bounds("breadcrumb:content/posts/first.md").is_none());
+        assert!(
+            view.debug_bounds("breadcrumb:content/posts/2026/note.md")
+                .is_some()
+        );
+        assert!(
+            view.debug_bounds("breadcrumb:content/posts/first.md")
+                .is_none()
+        );
     }
 
     #[gpui::test]
@@ -1233,6 +1577,8 @@ mod tests {
                     rel: "posts/second.md".into(),
                     title: "Second post".into(),
                     draft: true,
+                    tags: Vec::new(),
+                    categories: Vec::new(),
                 });
                 root.toggle_sidebar(cx);
             });
@@ -1398,7 +1744,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn folder_context_menu_creates_a_directory_then_opens_a_file_inside_it(cx: &mut TestAppContext) {
+    fn folder_context_menu_creates_a_directory_then_opens_a_file_inside_it(
+        cx: &mut TestAppContext,
+    ) {
         let fixture = PostFixture::new("sidebar-folder-create");
         fs::create_dir(fixture.dir.join("content/gallery")).unwrap();
         let window = fixture.open(cx);
@@ -1433,13 +1781,17 @@ mod tests {
         folder: &'static str,
         command: &'static str,
     ) {
-        let row = view.debug_bounds(folder).expect("folder in the content tree");
+        let row = view
+            .debug_bounds(folder)
+            .expect("folder in the content tree");
         let center = row.center();
         let right = gpui::MouseButton::Right;
         let modifiers = gpui::Modifiers::none();
         view.simulate_mouse_down(center, right, modifiers);
         view.simulate_mouse_up(center, right, modifiers);
-        let item = view.debug_bounds(command).expect("folder context menu command");
+        let item = view
+            .debug_bounds(command)
+            .expect("folder context menu command");
         view.simulate_click(item.center(), gpui::Modifiers::none());
     }
 
@@ -1463,6 +1815,7 @@ mod tests {
         click_folder_command(&mut view, "content-root", "new-file-here");
         view.simulate_input("welcome");
         view.simulate_keystrokes("enter");
+        view.run_until_parked();
         assert!(empty.dir.join("content/welcome.md").is_file());
         assert!(!empty.dir.join("content/posts").exists());
     }
@@ -1480,7 +1833,13 @@ mod tests {
             root.update(cx, |root, cx| {
                 root.site = Some(fixture.site());
                 let error = root
-                    .create_entry(Path::new("posts"), "new-draft", NewEntryKind::File, cx)
+                    .create_entry(
+                        &fixture.dir.join("content"),
+                        Path::new("posts"),
+                        "new-draft",
+                        NewEntryKind::File,
+                        cx,
+                    )
                     .unwrap_err();
                 assert!(error.starts_with("Could not save"));
             });
@@ -1496,9 +1855,19 @@ mod tests {
         cx.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             root.update(cx, |root, cx| {
-                root.create_entry(Path::new("posts"), "new-draft", NewEntryKind::File, cx)
-                    .unwrap();
+                root.create_entry(
+                    &fixture.dir.join("content"),
+                    Path::new("posts"),
+                    "new-draft",
+                    NewEntryKind::File,
+                    cx,
+                )
+                .unwrap();
             });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
             assert_eq!(root.read(cx).selected.as_ref(), Some(&draft_path));
         });
         assert_eq!(
@@ -1509,6 +1878,146 @@ mod tests {
             OpenDoc::load(&draft_path).unwrap().fm.get_bool("draft"),
             Some(true)
         );
+    }
+
+    fn require_hugo() -> bool {
+        let available = std::process::Command::new("hugo")
+            .arg("version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !available {
+            assert_ne!(std::env::var("SANTURI_REQUIRE_HUGO").as_deref(), Ok("1"));
+        }
+        available
+    }
+
+    #[gpui::test]
+    fn hugo_integration_sidebar_creates_a_bundle_in_the_selected_language(cx: &mut TestAppContext) {
+        if !require_hugo() {
+            return;
+        }
+        let fixture = PostFixture::new("sidebar-multilingual-bundle");
+        fs::remove_dir_all(fixture.dir.join("content")).unwrap();
+        fs::remove_file(fixture.dir.join("hugo.toml")).unwrap();
+        for path in [
+            "config/_default",
+            "config/development",
+            "articles-dev/posts",
+            "persian/posts",
+        ] {
+            fs::create_dir_all(fixture.dir.join(path)).unwrap();
+        }
+        fs::write(fixture.dir.join("config/_default/hugo.toml"),
+            "contentDir = 'articles'\n[languages.en]\nlabel = 'English'\n[languages.fa]\nlabel = 'فارسی'\ncontentDir = 'persian'\n").unwrap();
+        fs::write(
+            fixture.dir.join("config/development/hugo.toml"),
+            "contentDir = 'articles-dev'",
+        )
+        .unwrap();
+        fs::write(fixture.dir.join("articles-dev/posts/open.md"), "English").unwrap();
+        let persian = fixture.dir.join("persian/posts/persian.md");
+        fs::write(&persian, "فارسی").unwrap();
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&persian, cx));
+        });
+        view.run_until_parked();
+
+        assert!(view.debug_bounds("content-root:articles-dev").is_some());
+        assert!(view.debug_bounds("content-root:persian").is_some());
+        assert!(
+            view.debug_bounds("breadcrumb:persian/posts/persian.md")
+                .is_some()
+        );
+        click_folder_command(&mut view, "dir-persian/posts", "new-bundle-here");
+        view.simulate_input("spring");
+        assert!(view.debug_bounds("new-entry-destination").is_some());
+        view.simulate_keystrokes("enter");
+        view.run_until_parked();
+
+        let bundle = fixture.dir.join("persian/posts/spring/index.md");
+        let doc = OpenDoc::load(&bundle).unwrap();
+        assert_eq!(doc.fm.get_bool("draft"), Some(true));
+        assert!(!fixture.dir.join("articles-dev/posts/spring").exists());
+        assert!(
+            view.debug_bounds("breadcrumb:persian/posts/spring/index.md")
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn hugo_integration_preview_flushes_then_reopens_the_saved_page_on_the_same_server(
+        cx: &mut TestAppContext,
+    ) {
+        if !require_hugo() {
+            return;
+        }
+        let fixture = PostFixture::new("ui-preview-request");
+        fs::write(
+            fixture.dir.join("hugo.toml"),
+            "baseURL = 'https://example.test/blog/'",
+        )
+        .unwrap();
+        fs::create_dir_all(fixture.dir.join("layouts/_default")).unwrap();
+        fs::write(
+            fixture.dir.join("layouts/_default/single.html"),
+            "{{ .Content }}",
+        )
+        .unwrap();
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.preview_launches = Some(Vec::new());
+                root.open_project(&fixture.dir, cx);
+            });
+        });
+        view.run_until_parked();
+        type_pending_edit(&mut view);
+        let click_preview = |view: &mut VisualTestContext| {
+            view.update(|window, cx| {
+                let root = window.root::<Root>().flatten().unwrap();
+                root.update(cx, Root::toggle_preview);
+            });
+            view.run_until_parked();
+        };
+        click_preview(&mut view);
+        let first = view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let root = root.read(cx);
+            assert!(root.preview_error.is_none(), "{:?}", root.preview_error);
+            assert_eq!(root.preview_launches.as_ref().unwrap().len(), 1);
+            root.preview_launches.as_ref().unwrap()[0].clone()
+        });
+        assert!(first.ends_with("/blog/posts/first/"), "{first}");
+        assert_eq!(
+            OpenDoc::load(&fixture.first).unwrap().body,
+            "Pending First post"
+        );
+
+        view.simulate_input("Fresh ");
+        // Model a completed auto-save before the next eye click. The clean editor
+        // still needs to associate that write with Hugo's next rebuild.
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let editor = root.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.save_now(cx).unwrap());
+            assert!(editor.read(cx).last_save_started().is_some());
+            assert!(!editor.read(cx).is_dirty());
+        });
+        click_preview(&mut view);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let root = root.read(cx);
+            assert!(root.preview_error.is_none(), "{:?}", root.preview_error);
+            assert_eq!(
+                root.preview_launches.as_ref().unwrap(),
+                &[first.clone(), first]
+            );
+        });
     }
 
     #[gpui::test]

@@ -9,13 +9,13 @@ use gpui::{
     deferred, div, prelude::*, px,
 };
 
+use crate::Root;
+use crate::hugo::NewEntryKind;
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
 use crate::ui::{icons, text_field::TextField};
-use crate::{NewEntryKind, Root};
 
-/// One node of the `content/` tree. Dirs keep the path relative to
-/// `content/` so collapsing state can be keyed by path.
+/// One node of a configured content tree, with paths relative to its root.
 #[derive(Clone, Debug)]
 enum Node {
     Dir {
@@ -67,7 +67,16 @@ fn toggle_expanded(expanded: &mut BTreeSet<PathBuf>, rel: &Path) {
     }
 }
 
+struct TreeRoot {
+    path: PathBuf,
+    id: String,
+    dir_prefix: String,
+    label: String,
+    nodes: Vec<Node>,
+}
+
 struct FolderPopup {
+    root: PathBuf,
     folder: PathBuf,
     position: Point<Pixels>,
     previous_focus: Option<FocusHandle>,
@@ -179,6 +188,7 @@ impl Sidebar {
 
     fn open_folder_menu(
         &mut self,
+        root: PathBuf,
         folder: PathBuf,
         event: &MouseDownEvent,
         window: &mut Window,
@@ -191,6 +201,7 @@ impl Sidebar {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.popup = Some(FolderPopup {
+            root,
             folder,
             position: event.position,
             previous_focus,
@@ -211,7 +222,21 @@ impl Sidebar {
 
     fn prompt_for_name(&mut self, kind: NewEntryKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(popup) = &mut self.popup else { return };
-        let field = cx.new(|cx| TextField::new("new-content-name", false, cx));
+        let sidebar = cx.weak_entity();
+        let field = cx.new(|cx| {
+            let mut field = TextField::new("new-content-name", false, cx);
+            field.set_on_edit(Box::new(move |_, _, cx| {
+                let _ = sidebar.update(cx, |sidebar, cx| {
+                    if let Some(FolderPopupState::Name { error, .. }) =
+                        sidebar.popup.as_mut().map(|popup| &mut popup.state)
+                    {
+                        *error = None;
+                    }
+                    cx.notify();
+                });
+            }));
+            field
+        });
         window.focus(&field.read(cx).focus_handle(cx), cx);
         popup.state = FolderPopupState::Name {
             kind,
@@ -223,6 +248,7 @@ impl Sidebar {
 
     fn submit_new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(FolderPopup {
+            root: content_root,
             folder,
             state: FolderPopupState::Name { kind, field, error },
             ..
@@ -234,9 +260,11 @@ impl Sidebar {
             return;
         };
         let name = field.read(cx).text().to_owned();
-        match root.update(cx, |root, cx| root.create_entry(folder, &name, *kind, cx)) {
+        match root.update(cx, |root, cx| {
+            root.create_entry(content_root, folder, &name, *kind, cx)
+        }) {
             Ok(()) => {
-                self.expanded.insert(folder.clone());
+                self.expanded.insert(content_root.join(folder));
                 self.close_popup(window, cx);
             }
             Err(message) => {
@@ -312,6 +340,12 @@ impl Sidebar {
                         cx,
                     ))
                     .child(action(
+                        "new-bundle-here",
+                        "New Page Bundle…",
+                        NewEntryKind::Bundle,
+                        cx,
+                    ))
+                    .child(action(
                         "new-folder-here",
                         "New Folder…",
                         NewEntryKind::Folder,
@@ -323,20 +357,18 @@ impl Sidebar {
                 .child(div().title_md().child(match kind {
                     NewEntryKind::File => "New Markdown File",
                     NewEntryKind::Folder => "New Folder",
+                    NewEntryKind::Bundle => "New Page Bundle",
                 }))
+                .child(field.clone())
                 .child(
                     div()
+                        .id("new-entry-destination")
+                        .debug_selector(|| "new-entry-destination".into())
                         .mono_sm()
                         .text_color(colors.on_variant)
-                        .truncate()
-                        .child(
-                            Path::new("content")
-                                .join(&popup.folder)
-                                .display()
-                                .to_string(),
-                        ),
+                        .overflow_x_scroll()
+                        .child(self.popup_destination(popup, *kind, field.read(cx).text(), cx)),
                 )
-                .child(field.clone())
                 .children(error.as_ref().map(|message| {
                     div()
                         .id("new-entry-error")
@@ -374,6 +406,30 @@ impl Sidebar {
         )
     }
 
+    fn popup_destination(
+        &self,
+        popup: &FolderPopup,
+        kind: NewEntryKind,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> String {
+        let directory = popup.root.join(&popup.folder);
+        self.root.as_ref().map_or_else(
+            || directory.display().to_string(),
+            |root| {
+                let root = root.read(cx);
+                let path = root
+                    .new_entry_path(&popup.root, &popup.folder, name, kind)
+                    .unwrap_or_else(|_| directory.clone());
+                let relative = root
+                    .site_ref()
+                    .and_then(|site| path.strip_prefix(&site.root).ok())
+                    .unwrap_or(&path);
+                relative.display().to_string()
+            },
+        )
+    }
+
     fn toggle_dir(&mut self, rel: &Path, cx: &mut Context<Self>) {
         toggle_expanded(&mut self.expanded, rel);
         cx.notify();
@@ -386,6 +442,7 @@ impl Sidebar {
 
     fn dir_row(
         &self,
+        root: &TreeRoot,
         name: &str,
         rel: &Path,
         open: bool,
@@ -393,17 +450,18 @@ impl Sidebar {
         cx: &mut Context<Self>,
         colors: Palette,
     ) -> Stateful<Div> {
-        let path = rel.to_path_buf();
-        let popup_path = path.clone();
+        let path = root.path.join(rel);
+        let root_path = root.path.clone();
+        let popup_path = rel.to_path_buf();
         let label = rel.to_string_lossy().replace(MAIN_SEPARATOR, "/");
-        let id = format!("dir-{label}");
+        let id = format!("dir-{}{label}", root.dir_prefix);
         div()
             .id(id.clone())
             .debug_selector(move || id.clone().into())
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event, window, cx| {
-                    this.open_folder_menu(popup_path.clone(), event, window, cx);
+                    this.open_folder_menu(root_path.clone(), popup_path.clone(), event, window, cx);
                 }),
             )
             .role(Role::Button)
@@ -454,6 +512,7 @@ impl Sidebar {
 
     fn node_views(
         &self,
+        root: &TreeRoot,
         nodes: &[Node],
         depth: usize,
         selected: Option<&PathBuf>,
@@ -472,13 +531,20 @@ impl Sidebar {
                     rel,
                     children,
                 } => {
-                    let open = self.expanded.contains(rel);
+                    let open = self.expanded.contains(&root.path.join(rel));
                     out.push(
-                        self.dir_row(name, rel, open, depth, cx, colors)
+                        self.dir_row(root, name, rel, open, depth, cx, colors)
                             .into_any_element(),
                     );
                     if open {
-                        out.extend(self.node_views(children, depth + 1, selected, cx, colors));
+                        out.extend(self.node_views(
+                            root,
+                            children,
+                            depth + 1,
+                            selected,
+                            cx,
+                            colors,
+                        ));
                     }
                 }
             }
@@ -501,7 +567,7 @@ impl Sidebar {
             (colors.sidebar, colors.on_variant)
         };
         div()
-            .id(format!("file-{}", entry.rel.display()))
+            .id(format!("file-{}", entry.path.display()))
             .role(Role::Button)
             .aria_label(entry.title.clone())
             .flex()
@@ -546,28 +612,85 @@ impl Render for Sidebar {
         let editor = root.read(cx).editor.clone();
         if !self.editor_observed {
             cx.observe(&editor, |sidebar, _, cx| {
-                if sidebar.outlining { cx.notify(); }
-            }).detach();
+                if sidebar.outlining {
+                    cx.notify();
+                }
+            })
+            .detach();
             self.editor_observed = true;
         }
-        let (files, folders, drafts_only, selected, draft_count, has_site) =
+        let (trees, drafts_only, selected, draft_count, has_site) =
             root.read_with(cx, |root, _| {
+                let mut trees = Vec::new();
+                if let Some(site) = &root.site {
+                    let multiple = site.content_roots.len() > 1;
+                    for (index, content) in site.content_roots.iter().enumerate() {
+                        let relative = content
+                            .path
+                            .strip_prefix(&site.root)
+                            .unwrap_or(&content.path);
+                        let shown = relative.to_string_lossy().replace(MAIN_SEPARATOR, "/");
+                        let label = if multiple {
+                            format!("{} · {shown}/", content.language_labels.join(", "))
+                        } else {
+                            format!("{shown}/")
+                        };
+                        let dir_prefix = if multiple {
+                            format!("{shown}/")
+                        } else {
+                            String::new()
+                        };
+                        let id = if multiple {
+                            format!("content-root:{shown}")
+                        } else {
+                            "content-root".into()
+                        };
+                        let files: Vec<_> = root.root_files(content).cloned().collect();
+                        let folders = root
+                            .folders
+                            .get(index)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        trees.push(TreeRoot {
+                            path: content.path.clone(),
+                            id,
+                            dir_prefix,
+                            label,
+                            nodes: build_tree(&files, folders),
+                        });
+                    }
+                }
                 (
-                    root.visible_files(),
-                    root.folders.clone(),
+                    trees,
                     root.drafts_only,
                     root.selected.clone(),
-                    root.files.iter().filter(|f| f.draft).count(),
+                    root.files.iter().filter(|file| file.draft).count(),
                     root.site.is_some(),
                 )
             });
-
-        // Nested `content/` tree — dirs are collapsible and start closed;
-        // open paths live in `self.expanded`. Rows are built depth-first
-        // with explicit recursion so `cx` stays callable from each
-        // listener.
-        let tree = build_tree(&files, &folders);
-        let rows = self.node_views(&tree, 0, selected.as_ref(), cx, colors);
+        let mut rows = Vec::new();
+        for tree in &trees {
+            let path = tree.path.clone();
+            let id = tree.id.clone();
+            rows.push(
+                div()
+                    .id(id.clone())
+                    .debug_selector(move || id.clone().into())
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event, window, cx| {
+                            this.open_folder_menu(path.clone(), PathBuf::new(), event, window, cx);
+                        }),
+                    )
+                    .px(px(pt::SM))
+                    .mb(px(pt::MD - pt::XS))
+                    .mono_sm()
+                    .text_color(colors.on_variant)
+                    .child(tree.label.clone())
+                    .into_any_element(),
+            );
+            rows.extend(self.node_views(tree, &tree.nodes, 0, selected.as_ref(), cx, colors));
+        }
 
         div()
             .flex()
@@ -582,101 +705,83 @@ impl Render for Sidebar {
             .px(px(pt::MD))
             .py(px(pt::LG))
             .children(has_site.then(|| self.view_tabs(cx, colors)))
-            .when(has_site && self.outlining, |sidebar| sidebar.child(self.outline_view(editor, cx, colors)))
-            .when(!has_site || !self.outlining, |sidebar| sidebar
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(pt::LG))
-                    .child(
-                        // Drafts filter row — toggles `drafts_only`.
-                        div()
-                            .id("drafts-toggle")
-                            .role(Role::Switch)
-                            .aria_label("Show drafts only")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .rounded(px(radius::DEFAULT))
-                            .px(px(pt::SM))
-                            .py(px(pt::XS))
-                            .bg(if drafts_only {
-                                colors.container
-                            } else {
-                                colors.sidebar
-                            })
-                            .cursor_pointer()
-                            .hover(|style| style.bg(colors.container))
-                            .on_click(cx.listener(Self::toggle_drafts))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(pt::SM))
-                                    .child(icons::pen(colors.on_variant).w(px(16.)).h(px(16.)))
-                                    .child(
-                                        div()
-                                            .label_lg()
-                                            .text_color(if drafts_only {
-                                                colors.on_surface
-                                            } else {
-                                                colors.on_variant
-                                            })
-                                            .child("Drafts"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .label_sm()
-                                    .text_color(colors.on_variant)
-                                    .child(format!("{draft_count}")),
-                            ),
-                    )
-                    .child(if !has_site {
-                        div()
-                            .id("sidebar-empty")
-                            .px(px(pt::SM))
-                            .label_sm()
-                            .text_color(colors.on_variant)
-                            .child("No Hugo project open.")
-                    } else {
-                        div()
-                            .id("sidebar-tree")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .gap(px(pt::XS))
-                            .child(
-                                div()
-                                    .id("content-root")
-                                    .debug_selector(|| "content-root".into())
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|this, event, window, cx| {
-                                            this.open_folder_menu(
-                                                PathBuf::new(),
-                                                event,
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .px(px(pt::SM))
-                                    .mb(px(pt::MD - pt::XS))
-                                    .mono_sm()
-                                    .text_color(colors.on_variant)
-                                    .child("content/"),
-                            )
-                            .children(rows)
-                    }),
-            ))
+            .when(has_site && self.outlining, |sidebar| {
+                sidebar.child(self.outline_view(editor, cx, colors))
+            })
+            .when(!has_site || !self.outlining, |sidebar| {
+                sidebar.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .gap(px(pt::LG))
+                        .child(
+                            // Drafts filter row — toggles `drafts_only`.
+                            div()
+                                .id("drafts-toggle")
+                                .role(Role::Switch)
+                                .aria_label("Show drafts only")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(radius::DEFAULT))
+                                .px(px(pt::SM))
+                                .py(px(pt::XS))
+                                .bg(if drafts_only {
+                                    colors.container
+                                } else {
+                                    colors.sidebar
+                                })
+                                .cursor_pointer()
+                                .hover(|style| style.bg(colors.container))
+                                .on_click(cx.listener(Self::toggle_drafts))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(pt::SM))
+                                        .child(icons::pen(colors.on_variant).w(px(16.)).h(px(16.)))
+                                        .child(
+                                            div()
+                                                .label_lg()
+                                                .text_color(if drafts_only {
+                                                    colors.on_surface
+                                                } else {
+                                                    colors.on_variant
+                                                })
+                                                .child("Drafts"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .label_sm()
+                                        .text_color(colors.on_variant)
+                                        .child(format!("{draft_count}")),
+                                ),
+                        )
+                        .child(if !has_site {
+                            div()
+                                .id("sidebar-empty")
+                                .px(px(pt::SM))
+                                .label_sm()
+                                .text_color(colors.on_variant)
+                                .child("No Hugo project open.")
+                        } else {
+                            div()
+                                .id("sidebar-tree")
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .gap(px(pt::XS))
+                                .children(rows)
+                        }),
+                )
+            })
             .children(self.render_folder_popup(cx, colors))
     }
 }
@@ -693,6 +798,8 @@ mod tests {
             rel: PathBuf::from(rel),
             title: stem.trim_end_matches(".md").to_string(),
             draft: false,
+            tags: Vec::new(),
+            categories: Vec::new(),
         }
     }
 

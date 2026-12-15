@@ -389,6 +389,12 @@ fn http_status(addr: SocketAddr, path: &str) -> io::Result<u16> {
 #[derive(Clone, Copy, Debug)]
 pub struct PreviewCheckpoint(Instant);
 
+impl PreviewCheckpoint {
+    pub fn before_write(started: Instant) -> Self {
+        Self(started)
+    }
+}
+
 #[derive(Clone)]
 pub struct HugoPagePreview {
     root: PathBuf,
@@ -397,8 +403,9 @@ pub struct HugoPagePreview {
 }
 
 impl HugoPagePreview {
+    #[cfg(test)]
     pub fn checkpoint(&self) -> PreviewCheckpoint {
-        PreviewCheckpoint(Instant::now())
+        PreviewCheckpoint::before_write(Instant::now())
     }
 
     /// Resolve the saved document with Hugo and wait for its rendered local URL.
@@ -1029,7 +1036,7 @@ mod tests {
             "{}",
             post.body
         );
-        post.fm.set_str("slug", "مسیر");
+        post.fm.set_str("slug", "مسیر").unwrap();
         post.save().unwrap();
 
         let file_bundle = project
@@ -1113,7 +1120,7 @@ mod tests {
         assert!(rendered_page(&updated).contains("Updated content at the existing permalink"));
 
         let checkpoint = preview.checkpoint();
-        post.fm.set_str("slug", "the-new-slug");
+        post.fm.set_str("slug", "the-new-slug").unwrap();
         post.save().unwrap();
         let moved = preview
             .resolve_page(&post.path, Some(checkpoint), &cancelled)

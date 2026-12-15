@@ -328,14 +328,13 @@ pub struct FileEntry {
     pub rel: PathBuf,
     pub title: String,
     pub draft: bool,
+    pub tags: Vec<String>,
+    pub categories: Vec<String>,
 }
 
 impl FileEntry {
-    /// Read the existing tags and categories independently.
-    pub fn taxonomy_terms(&self) -> (Vec<String>, Vec<String>) {
-        read_frontmatter(&self.path)
-            .map(|fm| (fm.get_list("tags"), fm.get_list("categories")))
-            .unwrap_or_default()
+    pub fn taxonomy_terms(&self) -> (&[String], &[String]) {
+        (&self.tags, &self.categories)
     }
 }
 
@@ -365,12 +364,33 @@ fn scan_directory(root: &Path) -> (Vec<FileEntry>, Vec<PathBuf>) {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
         {
-            let (title, draft) = read_title_and_draft(&path);
+            let fm = fs::read_to_string(&path).ok().and_then(|text| {
+                super::frontmatter::Frontmatter::from_file(&text)
+                    .ok()
+                    .map(|(fm, _)| fm)
+            });
+            let title = fm
+                .as_ref()
+                .and_then(|fm| fm.get_str("title"))
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| default_file_title(&path));
+            let (draft, tags, categories) = fm.map_or_else(
+                || (false, Vec::new(), Vec::new()),
+                |fm| {
+                    (
+                        fm.get_bool("draft").unwrap_or(false),
+                        fm.get_list("tags"),
+                        fm.get_list("categories"),
+                    )
+                },
+            );
             files.push(FileEntry {
                 path,
                 rel,
                 title,
                 draft,
+                tags,
+                categories,
             });
         }
     }
@@ -378,30 +398,14 @@ fn scan_directory(root: &Path) -> (Vec<FileEntry>, Vec<PathBuf>) {
     (files, folders)
 }
 
-fn read_title_and_draft(path: &Path) -> (String, bool) {
+fn default_file_title(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let fallback = if stem == "index" || stem.starts_with("index.") {
-        path.parent()
-            .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy())
-            .unwrap_or(stem)
-    } else {
-        stem
-    };
-    let Some(fm) = read_frontmatter(path) else {
-        return (fallback.into_owned(), false);
-    };
-    let title = fm
-        .get_str("title")
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| fallback.into_owned());
-    (title, fm.get_bool("draft").unwrap_or(false))
-}
-
-fn read_frontmatter(path: &Path) -> Option<super::frontmatter::Frontmatter> {
-    let text = fs::read_to_string(path).ok()?;
-    let (format, raw, _) = super::frontmatter::split_raw(&text);
-    super::frontmatter::Frontmatter::parse(format?, raw).ok()
+    if stem == "index" || stem.starts_with("index.") {
+        if let Some(name) = path.parent().and_then(Path::file_name) {
+            return name.to_string_lossy().into_owned();
+        }
+    }
+    stem.into_owned()
 }
 
 pub(super) fn path_for_entry(root: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
@@ -434,34 +438,6 @@ pub(super) fn path_for_entry(root: &Path, folder: &Path, name: &str) -> io::Resu
         ));
     }
     Ok(directory.join(name))
-}
-
-/// Compatibility for callers that still use a single content tree.
-#[derive(Clone, Debug)]
-pub struct HugoProject {
-    pub root: PathBuf,
-    pub theme: String,
-    pub content_dir: PathBuf,
-}
-
-pub fn detect_project(start: &Path) -> Option<HugoProject> {
-    let project = resolve_project(start).ok()??;
-    let content_dir = project.content_roots.first()?.path.clone();
-    Some(HugoProject {
-        root: project.root,
-        theme: project.theme,
-        content_dir,
-    })
-}
-
-pub fn scan_content(project: &HugoProject) -> (Vec<FileEntry>, Vec<PathBuf>) {
-    scan_directory(&project.content_dir)
-}
-
-impl HugoProject {
-    pub fn path_for_new_entry(&self, folder: &Path, name: &str) -> io::Result<PathBuf> {
-        path_for_entry(&self.content_dir, folder, name)
-    }
 }
 
 #[cfg(test)]
@@ -506,7 +482,7 @@ mod tests {
         assert_eq!(files[1].title, "story");
         assert_eq!(
             files[1].taxonomy_terms(),
-            (vec!["notes".to_owned()], vec!["Travel".to_owned()])
+            (&["notes".to_owned()][..], &["Travel".to_owned()][..])
         );
     }
 
