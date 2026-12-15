@@ -38,6 +38,7 @@ struct HugoOutput {
     port_in_use: bool,
     finished: bool,
     tail: VecDeque<String>,
+    errors: VecDeque<String>,
     events: Vec<PathBuf>,
     rebuilding: Option<Rebuild>,
     rebuilds: VecDeque<Rebuild>,
@@ -74,15 +75,15 @@ impl HugoOutput {
         if line.starts_with("DEBUG ") || line.starts_with("INFO ") {
             return;
         }
-        if self.tail.len() == DIAGNOSTIC_LINES {
-            self.tail.pop_front();
-        }
-        let limit = if is_error_line(line) {
-            MAX_ERROR_CHARS
+        let (lines, limit) = if is_error_line(line) {
+            (&mut self.errors, MAX_ERROR_CHARS)
         } else {
-            512
+            (&mut self.tail, 512)
         };
-        self.tail.push_back(line.chars().take(limit).collect());
+        if lines.len() == DIAGNOSTIC_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line.chars().take(limit).collect());
     }
 
     fn record_rebuild(&mut self, line: &str) {
@@ -115,18 +116,35 @@ impl HugoOutput {
     }
 
     fn describe(&self, mut message: String) -> String {
-        let has_error = self.tail.iter().any(|line| is_error_line(line));
+        if self.errors.iter().any(|line| {
+            line.split_once("access denied: \"")
+                .and_then(|(_, denied)| {
+                    denied.split_once("\" is not whitelisted in policy \"security.exec.allow\"")
+                })
+                .and_then(|(command, _)| command.rsplit(['/', '\\']).next())
+                .is_some_and(|name| {
+                    matches!(name, "sass" | "dart-sass" | "sass.exe" | "dart-sass.exe")
+                })
+        }) {
+            message.push_str("\nHugo blocked Dart Sass under security.exec.allow.");
+            message.push_str(
+                "\nWith Hugo's default policy, put Sass on PATH and set DART_SASS_BINARY=sass.",
+            );
+        }
         if self
-            .tail
+            .errors
             .iter()
+            .chain(&self.tail)
             .any(|line| line.contains("You need to install Dart Sass"))
         {
             message.push_str("\nThis site's styles require standalone Dart Sass (sass) on PATH.");
         }
-        for line in &self.tail {
-            if has_error && !is_error_line(line) {
-                continue;
-            }
+        let lines = if self.errors.is_empty() {
+            &self.tail
+        } else {
+            &self.errors
+        };
+        for line in lines {
             // Hugo prints Cobra's flag help on some config errors.
             if line.starts_with('-') || line.starts_with("Use \"hugo server [command] --help\"") {
                 continue;
@@ -790,6 +808,35 @@ mod tests {
         assert!(diagnostic.contains("You need to install Dart Sass"));
         assert!(!diagnostic.contains("Watching for changes"));
         assert!(!diagnostic.contains("Built in"));
+    }
+
+    #[test]
+    fn startup_diagnostics_keep_the_sass_error_after_the_security_config_dump() {
+        let mut output = HugoOutput::default();
+        let lines = r#"
+ERROR error building site: error calling toCSS: access denied: "/opt/dart-sass/sass" is not whitelisted in policy "security.exec.allow"; the current security configuration is:
+    [security.exec]
+      allow = ['^(dart-)?sass$']
+    [security.funcs]
+      getenv = ['^HUGO_', '^CI$']
+    [security.http]
+      methods = ['(?i)GET|POST']
+    [security.node]
+      allowRead = ['.']
+      allowWrite = []
+      disable = false
+render of "/" failed: error calling toCSS: access denied
+"#;
+        for line in lines.lines() {
+            output.record(line, 1313, true);
+        }
+
+        let diagnostic = output.describe("Hugo Live Preview exited during startup.".into());
+        assert!(diagnostic.contains(r#"access denied: "/opt/dart-sass/sass""#));
+        assert!(diagnostic.contains("security.exec.allow"));
+        assert!(diagnostic.contains("DART_SASS_BINARY"));
+        assert!(diagnostic.contains("PATH"));
+        assert!(!diagnostic.contains("[security.node]"));
     }
 
     #[test]
