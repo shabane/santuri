@@ -731,6 +731,9 @@ pub fn open_browser(url: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) static HUGO_INTEGRATION_SERVER: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -916,8 +919,6 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         response
     }
-
-    static HUGO_INTEGRATION_SERVER: Mutex<()> = Mutex::new(());
 
     #[test]
     fn hugo_integration_conventional_site_process_lifecycle() {

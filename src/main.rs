@@ -1901,6 +1901,36 @@ mod tests {
         available
     }
 
+    fn wait_for_hugo_ui(
+        view: &mut VisualTestContext,
+        operation: &str,
+        ready: impl Fn(&Root) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        loop {
+            view.run_until_parked();
+            if view.update(|window, cx| {
+                let root = window.root::<Root>().flatten().unwrap();
+                let root = root.read(cx);
+                let complete = ready(root);
+                assert!(
+                    complete || Instant::now() < deadline,
+                    "Timed out waiting for {operation}. Preview error: {:?}. Notices: {:?}",
+                    root.preview_error,
+                    root.notices
+                        .iter()
+                        .map(|notice| notice.text.as_str())
+                        .collect::<Vec<_>>(),
+                );
+                complete
+            }) {
+                return;
+            }
+            // GPUI can park before the editor's filesystem thread wakes the save task.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[gpui::test]
     fn hugo_integration_sidebar_creates_a_bundle_in_the_selected_language(cx: &mut TestAppContext) {
         if !require_hugo() {
@@ -1933,7 +1963,9 @@ mod tests {
             let root = window.root::<Root>().flatten().unwrap();
             root.update(cx, |root, cx| root.open_project(&persian, cx));
         });
-        view.run_until_parked();
+        wait_for_hugo_ui(&mut view, "the multilingual project to open", |root| {
+            root.selected.as_ref() == Some(&persian)
+        });
 
         assert!(view.debug_bounds("content-root:articles-dev").is_some());
         assert!(view.debug_bounds("content-root:persian").is_some());
@@ -1945,9 +1977,11 @@ mod tests {
         view.simulate_input("spring");
         assert!(view.debug_bounds("new-entry-destination").is_some());
         view.simulate_keystrokes("enter");
-        view.run_until_parked();
-
         let bundle = fixture.dir.join("persian/posts/spring/index.md");
+        wait_for_hugo_ui(&mut view, "the new bundle to open", |root| {
+            root.selected.as_ref() == Some(&bundle)
+        });
+
         let doc = OpenDoc::load(&bundle).unwrap();
         assert_eq!(doc.fm.get_bool("draft"), Some(true));
         assert!(!fixture.dir.join("articles-dev/posts/spring").exists());
@@ -1964,6 +1998,9 @@ mod tests {
         if !require_hugo() {
             return;
         }
+        let _server_lock = hugo::server::HUGO_INTEGRATION_SERVER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let fixture = PostFixture::new("ui-preview-request");
         fs::write(
             fixture.dir.join("hugo.toml"),
@@ -1985,16 +2022,27 @@ mod tests {
                 root.open_project(&fixture.dir, cx);
             });
         });
-        view.run_until_parked();
+        wait_for_hugo_ui(&mut view, "the preview project to open", |root| {
+            root.site
+                .as_ref()
+                .is_some_and(|site| site.root == fixture.dir)
+                && root.selected.as_ref() == Some(&fixture.first)
+        });
         type_pending_edit(&mut view);
         let click_preview = |view: &mut VisualTestContext| {
             view.update(|window, cx| {
                 let root = window.root::<Root>().flatten().unwrap();
                 root.update(cx, Root::toggle_preview);
             });
-            view.run_until_parked();
         };
-        click_preview(&mut view);
+        let open_page = |view: &mut VisualTestContext, launch_count| {
+            click_preview(view);
+            wait_for_hugo_ui(view, "the requested preview page to open", |root| {
+                root.preview_error.is_some()
+                    || root.preview_launches.as_ref().unwrap().len() >= launch_count
+            });
+        };
+        open_page(&mut view, 1);
         let (first, started) = view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             let root = root.read(cx);
@@ -2021,7 +2069,7 @@ mod tests {
             assert!(editor.read(cx).last_save_started().is_some());
             assert!(!editor.read(cx).is_dirty());
         });
-        click_preview(&mut view);
+        open_page(&mut view, 2);
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             let root = root.read(cx);
@@ -2038,7 +2086,7 @@ mod tests {
             "A newly imported attachment",
         )
         .unwrap();
-        click_preview(&mut view);
+        open_page(&mut view, 3);
         let home = view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             let root = root.read(cx);
@@ -2074,11 +2122,16 @@ mod tests {
 
         fs::remove_file(&fixture.first).unwrap();
         click_preview(&mut view);
+        wait_for_hugo_ui(&mut view, "the missing-page preview notice", |root| {
+            root.preview_error.is_some()
+        });
         let action = view
             .debug_bounds("open-site-preview")
             .expect("explicit site fallback after the page lookup failed");
         view.simulate_click(action.center(), gpui::Modifiers::none());
-        view.run_until_parked();
+        wait_for_hugo_ui(&mut view, "the site preview to open", |root| {
+            root.preview_launches.as_ref().unwrap().len() >= 4
+        });
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             let root = root.read(cx);
