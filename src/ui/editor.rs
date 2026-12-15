@@ -1515,13 +1515,8 @@ impl Editor {
         self.fm.get_str(key).unwrap_or_default()
     }
 
-    pub fn fm_tags(&self) -> Vec<String> {
-        let tags = self.fm.get_list("tags");
-        if tags.is_empty() {
-            self.fm.get_list("categories")
-        } else {
-            tags
-        }
+    pub(super) fn fm_list(&self, key: &str) -> Vec<String> {
+        self.fm.get_list(key)
     }
 
     pub fn fm_draft(&self) -> bool {
@@ -1593,23 +1588,31 @@ impl Editor {
             return Ok(());
         }
         let mut updated = self.fm.clone();
-        if matches!(key, "tags" | "categories") {
-            let values = value
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            updated
-                .set_list(key, &values)
-                .map_err(|error| error.to_string())?;
-        } else {
-            updated
-                .set_str(key, value)
-                .map_err(|error| error.to_string())?;
-        }
+        updated
+            .set_str(key, value)
+            .map_err(|error| error.to_string())?;
         if updated.source() != self.fm.source() {
             self.checkpoint(OpKind::Type);
+            self.commit_front_matter(updated, cx);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_fm_list(
+        &mut self,
+        key: &str,
+        values: &[String],
+        cx: &mut Context<Self>,
+    ) -> SaveResult {
+        if self.path.is_none() {
+            return Ok(());
+        }
+        let mut updated = self.fm.clone();
+        updated
+            .set_list(key, values)
+            .map_err(|error| error.to_string())?;
+        if updated.source() != self.fm.source() {
+            self.checkpoint(OpKind::Structural);
             self.commit_front_matter(updated, cx);
         }
         Ok(())

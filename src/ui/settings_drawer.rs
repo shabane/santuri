@@ -1,12 +1,6 @@
-//! Post Settings slide-over drawer — Phase 5.
-//! Stitch: `docs/pre designed UI/hugo_post_settings_drawer/code.html`
-//! lines 187-264: `fixed right w-[380px] bg #242424 border-l #2A2A2A`,
-//! header + cover upload + slug + meta description + tags pills +
-//! Draft switch + footer `content/posts/ · TOML/YAML`.
-//!
-//! Fields read the open document's front matter and write straight back
-//! through `Editor::set_fm_field` (unknown keys untouched). Triggered by
-//! the sliders icon; rendered by `Root` when `drawer_open`.
+//! The current post’s metadata controls and front matter source editor.
+
+mod taxonomy;
 
 use gpui::{
     ClickEvent, Context, Div, Entity, Focusable, IntoElement, PathPromptOptions, Role, Window, div,
@@ -19,6 +13,8 @@ use crate::theme::{color::Palette, pt, radius};
 use crate::ui::editor::{Editor, HeaderRevision};
 use crate::ui::icons;
 use crate::ui::text_field::TextField;
+use crate::{Root, SaveDoc};
+use taxonomy::{Taxonomy, TaxonomyField};
 
 pub struct SettingsDrawer {
     root: Option<Entity<Root>>,
@@ -31,7 +27,9 @@ pub struct SettingsDrawer {
     cover: Option<Entity<TextField>>,
     slug: Option<Entity<TextField>>,
     desc: Option<Entity<TextField>>,
-    tags: Option<Entity<TextField>>,
+    tags: Option<Entity<TaxonomyField>>,
+    categories: Option<Entity<TaxonomyField>>,
+    taxonomy_generation: Option<u64>,
 }
 
 impl SettingsDrawer {
@@ -48,6 +46,8 @@ impl SettingsDrawer {
             slug: None,
             desc: None,
             tags: None,
+            categories: None,
+            taxonomy_generation: None,
         }
     }
 
@@ -58,9 +58,15 @@ impl SettingsDrawer {
         cx: &mut Context<Self>,
     ) {
         let this = cx.entity();
-        self.root = Some(root);
+        self.root = Some(root.clone());
         self.editor = Some(editor.clone());
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        cx.observe(&root, |drawer, root, cx| {
+            if drawer.taxonomy_generation != Some(root.read(cx).files_revision) {
+                cx.notify();
+            }
+        })
+        .detach();
         self.raw_field = Some(cx.new(|cx| {
             let mut field = TextField::new("drawer-front-matter", true, cx);
             field.set_visible_rows(8);
@@ -73,9 +79,6 @@ impl SettingsDrawer {
                 f.set_placeholder(placeholder);
                 if key == "description" {
                     f.set_visible_rows(3);
-                }
-                if key == "tags" {
-                    f.show_tag_icon();
                 }
                 f
             });
@@ -96,11 +99,8 @@ impl SettingsDrawer {
             "Concise summary for search engines and Open Graph cards...",
             "description",
         ));
-        self.tags = Some(make(
-            "drawer-tags",
-            "Add tag (e.g. hugo, editorial)",
-            "tags",
-        ));
+        self.tags = Some(cx.new(|cx| TaxonomyField::new(Taxonomy::Tags, editor.clone(), cx)));
+        self.categories = Some(cx.new(|cx| TaxonomyField::new(Taxonomy::Categories, editor, cx)));
     }
 
     fn editor_clone(&self) -> Option<Entity<Editor>> {
@@ -116,11 +116,10 @@ impl SettingsDrawer {
                     ed.fm_str("cover"),
                     ed.fm_str("slug"),
                     ed.fm_str("description"),
-                    ed.fm_tags().join(", "),
                 ))
             })
         });
-        if let Some((revision, cover, slug, desc, tags)) = doc
+        if let Some((revision, cover, slug, desc)) = doc
             && Some(revision) != self.loaded
         {
             self.loaded = Some(revision);
@@ -128,11 +127,27 @@ impl SettingsDrawer {
                 (&self.cover, cover),
                 (&self.slug, slug),
                 (&self.desc, desc),
-                (&self.tags, tags),
             ] {
                 if let Some(f) = field {
                     f.update(cx, |f, _| f.set_text(&text));
                 }
+            }
+        }
+    }
+
+    fn resync_taxonomy(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.as_ref().map(|root| root.read(cx)) else {
+            return;
+        };
+        let revision = root.files_revision;
+        if self.taxonomy_generation == Some(revision) {
+            return;
+        }
+        let (tags, categories) = taxonomy::project_terms(&root.files);
+        self.taxonomy_generation = Some(revision);
+        for (field, terms) in [(&self.tags, tags), (&self.categories, categories)] {
+            if let Some(field) = field {
+                field.update(cx, |field, cx| field.set_terms(terms, cx));
             }
         }
     }
@@ -310,8 +325,9 @@ impl Render for SettingsDrawer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Palette::for_window(window);
         self.resync(cx);
+        self.resync_taxonomy(cx);
 
-        let (theme, live, has_doc, draft, tags, dir_label, fmt_label, extra) =
+        let (theme, live, has_doc, draft, dir_label, fmt_label, extra) =
             match (self.root.clone(), self.editor_clone()) {
                 (Some(root), Some(editor)) => root.read_with(cx, |root, _| {
                     editor.read_with(cx, |ed, _| {
@@ -320,7 +336,6 @@ impl Render for SettingsDrawer {
                             root.server_running(),
                             ed.doc_path().is_some(),
                             ed.fm_draft(),
-                            ed.fm_tags(),
                             root.doc_dir_label(),
                             ed.fm_format_label().to_string(),
                             ed.fm_extra(),
@@ -332,7 +347,6 @@ impl Render for SettingsDrawer {
                     false,
                     false,
                     false,
-                    Vec::new(),
                     "content/".to_string(),
                     "TOML".to_string(),
                     Vec::new(),
@@ -396,7 +410,7 @@ impl Render for SettingsDrawer {
                 ),
         );
 
-        // Slug + meta description + tags fields (child entities).
+        // Slug and meta description fields.
         let slug_hint = self
             .slug
             .clone()
@@ -410,7 +424,6 @@ impl Render for SettingsDrawer {
                 Some(format!("/posts/{slug_hint}/")),
             ),
             ("Meta Description", self.desc.clone(), None),
-            ("Categories & Tags", self.tags.clone(), None),
         ] {
             let description_count = (label_text == "Meta Description").then(|| {
                 field
@@ -433,31 +446,16 @@ impl Render for SettingsDrawer {
             if let Some(hint) = extra_row {
                 col = col.child(div().label_sm().text_color(colors.on_variant).child(hint));
             }
-            if label_text == "Categories & Tags" && !tags.is_empty() {
-                let mut pills = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(pt::XS))
-                    .pt(px(pt::XS));
-                for tag in &tags {
-                    pills = pills.child(
-                        div()
-                            .rounded(px(radius::FULL))
-                            .bg(colors.container)
-                            .px(px(pt::SM))
-                            .py(px(4.0))
-                            .label_sm()
-                            .text_color(colors.on_surface)
-                            .child(tag.clone()),
-                    );
-                }
-                col = col.child(pills);
-            }
             field_rows.push(col);
         }
         for row in field_rows {
             rows = rows.child(row);
+        }
+
+        if has_doc {
+            rows = rows
+                .children(self.tags.clone())
+                .children(self.categories.clone());
         }
 
         // Draft toggle (Stitch: label + description left, switch right).
