@@ -13,6 +13,7 @@ use gpui::{
     prelude::*, px,
 };
 
+use crate::{Root, SaveDoc};
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
 use crate::ui::editor::{Editor, HeaderRevision};
