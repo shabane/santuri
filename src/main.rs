@@ -1995,12 +1995,15 @@ mod tests {
             view.run_until_parked();
         };
         click_preview(&mut view);
-        let first = view.update(|window, cx| {
+        let (first, started) = view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             let root = root.read(cx);
             assert!(root.preview_error.is_none(), "{:?}", root.preview_error);
             assert_eq!(root.preview_launches.as_ref().unwrap().len(), 1);
-            root.preview_launches.as_ref().unwrap()[0].clone()
+            (
+                root.preview_launches.as_ref().unwrap()[0].clone(),
+                root.preview.as_ref().unwrap().started,
+            )
         });
         assert!(first.ends_with("/blog/posts/first/"), "{first}");
         assert_eq!(
@@ -2025,8 +2028,62 @@ mod tests {
             assert!(root.preview_error.is_none(), "{:?}", root.preview_error);
             assert_eq!(
                 root.preview_launches.as_ref().unwrap(),
-                &[first.clone(), first]
+                &[first.clone(), first.clone()]
             );
+        });
+        let static_dir = fixture.dir.join("static");
+        fs::create_dir(&static_dir).unwrap();
+        fs::write(
+            static_dir.join("attached.txt"),
+            "A newly imported attachment",
+        )
+        .unwrap();
+        click_preview(&mut view);
+        let home = view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let root = root.read(cx);
+            let preview = root.preview.as_ref().unwrap();
+            assert!(preview.started > started);
+            assert!(preview.static_dir_present);
+            assert!(root.preview_error.is_none(), "{:?}", root.preview_error);
+            assert_eq!(root.preview_launches.as_ref().unwrap().len(), 3);
+            preview.server.as_ref().unwrap().url.clone()
+        });
+        let home_url = url::Url::parse(&home).unwrap();
+        let authority = (home_url.host_str().unwrap(), home_url.port().unwrap());
+        let mut connection = std::net::TcpStream::connect(authority).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        use std::io::{Read, Write};
+        write!(
+            connection,
+            "GET {}attached.txt HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+            home_url.path(),
+            authority.0,
+            authority.1
+        )
+        .unwrap();
+        let mut response = String::new();
+        connection.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.ends_with("A newly imported attachment"),
+            "{response}"
+        );
+
+        fs::remove_file(&fixture.first).unwrap();
+        click_preview(&mut view);
+        let action = view
+            .debug_bounds("open-site-preview")
+            .expect("explicit site fallback after the page lookup failed");
+        view.simulate_click(action.center(), gpui::Modifiers::none());
+        view.run_until_parked();
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let root = root.read(cx);
+            assert_eq!(root.preview_launches.as_ref().unwrap().len(), 4);
+            assert_eq!(root.preview_launches.as_ref().unwrap().last(), Some(&home));
         });
     }
 
