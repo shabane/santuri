@@ -1999,6 +1999,8 @@ mod tests {
         if !require_hugo() {
             return;
         }
+        // The real save worker wakes the test executor from a filesystem thread.
+        cx.executor().allow_parking();
         let _server_lock = hugo::server::HUGO_INTEGRATION_SERVER
             .lock()
             .unwrap_or_else(|error| error.into_inner());
