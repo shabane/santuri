@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use gpui::{Context, Entity, Focusable, KeyDownEvent, Role, Window, actions, div, prelude::*, px};
 
@@ -22,31 +22,36 @@ fn project_path<'a>(file: &'a FileEntry, root: Option<&Path>) -> &'a Path {
         .unwrap_or(&file.rel)
 }
 
+fn path_label(path: &Path) -> String {
+    path.to_string_lossy().replace(MAIN_SEPARATOR, "/")
+}
+
 fn ranked_files<'a>(
     files: &'a [FileEntry],
     root: Option<&Path>,
     query: &str,
 ) -> Vec<&'a FileEntry> {
     let query = query.trim().to_lowercase();
+    let path_query = query.replace(MAIN_SEPARATOR, "/");
     let mut ranked = Vec::new();
     for file in files {
         let name = file.rel.file_name().unwrap_or_default().to_string_lossy();
-        let relative = file.rel.to_string_lossy();
-        let displayed = project_path(file, root).to_string_lossy();
+        let relative = path_label(&file.rel);
+        let displayed = path_label(project_path(file, root));
         let rank = [
-            &file.title,
-            name.as_ref(),
-            relative.as_ref(),
-            displayed.as_ref(),
+            (file.title.as_str(), query.as_str()),
+            (name.as_ref(), query.as_str()),
+            (relative.as_str(), path_query.as_str()),
+            (displayed.as_str(), path_query.as_str()),
         ]
         .into_iter()
-        .filter_map(|field| {
+        .filter_map(|(field, query)| {
             let field = field.to_lowercase();
             if field == query {
                 Some(0)
-            } else if field.starts_with(&query) {
+            } else if field.starts_with(query) {
                 Some(1)
-            } else if field.contains(&query) {
+            } else if field.contains(query) {
                 Some(2)
             } else {
                 None
@@ -176,7 +181,7 @@ impl Root {
         }
         for (index, file) in files.into_iter().enumerate() {
             let path = file.path.clone();
-            let shown_path = project_path(file, root).display().to_string();
+            let shown_path = path_label(project_path(file, root));
             results = results.child(
                 div()
                     .id(("quick-open-row", index))
