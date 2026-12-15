@@ -1,10 +1,10 @@
 [package]
 name = "santuri"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Minimalist distraction-free Hugo markdown editor"
 license = "Apache-2.0"
-repository = "https://example.com/santuri"
+repository = "https://github.com/shabane/santuri"
 keywords = ["hugo", "markdown", "editor"]
 categories = ["text-processing"]
 rust-version = "1.89"

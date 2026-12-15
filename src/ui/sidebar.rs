@@ -829,7 +829,7 @@ mod tests {
     #[gpui::test]
     fn quick_open_matches_the_displayed_path_and_outline_is_keyboard_accessible(cx: &mut gpui::TestAppContext) {
         let project = tempfile::tempdir().unwrap();
-        let path = project.path().to_path_buf();
+        let path = project.path().canonicalize().unwrap();
         let posts = path.join("content/posts");
         std::fs::create_dir_all(&posts).unwrap();
         std::fs::write(path.join("hugo.toml"), "title = 'Navigation test'").unwrap();

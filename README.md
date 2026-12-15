@@ -4,11 +4,11 @@ Minimalist distraction-free Hugo markdown editor. A native, GPU-accelerated desk
 
 ## Linux AppImage
 
-Download the x86_64 AppImage and matching `.sha256` file for your release. Santuri targets Ubuntu 24.04 LTS and Manjaro desktops with Wayland or X11, a working Vulkan driver, fontconfig, and the desktop's XDG portal and `xdg-open` for the file picker and preview. Install FUSE 2 support for a mounted launch or use the extraction instructions below.
+Download the x86_64 AppImage and matching `.sha256` file from the [Linux AppImage workflow](https://github.com/shabane/santuri/actions/workflows/release-appimage.yml) run for your version tag. Santuri targets Ubuntu 24.04 LTS and Manjaro desktops with Wayland or X11, a working Vulkan driver, fontconfig, and the desktop's XDG portal and `xdg-open` for the file picker and preview. Install FUSE 2 support for a mounted launch or use the extraction instructions below.
 
 ```sh
 # Substitute the downloaded version.
-version=0.2.1
+version=0.2.2
 app="Santuri-$version-x86_64.AppImage"
 sha256sum --check "$app.sha256"
 chmod +x "$app"
