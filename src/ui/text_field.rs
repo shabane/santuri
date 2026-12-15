@@ -620,7 +620,13 @@ impl Element for FieldRow {
         let style = window.text_style();
         let line_height = window.line_height();
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let text = field.text.as_str();
+        let single_line;
+        let text = if field.multiline {
+            field.text.as_str()
+        } else {
+            single_line = field.text.replace(['\r', '\n'], " ");
+            single_line.as_str()
+        };
         let rtl = !field.multiline && is_rtl_line(text);
         let system = window.text_system();
         let base_run = TextRun {

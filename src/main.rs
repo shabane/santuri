@@ -984,6 +984,8 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-q", CloseEditor, None),
         KeyBinding::new("cmd-s", SaveDoc, Some("Editor")),
         KeyBinding::new("ctrl-s", SaveDoc, Some("Editor")),
+        KeyBinding::new("cmd-s", SaveDoc, Some("DrawerField")),
+        KeyBinding::new("ctrl-s", SaveDoc, Some("DrawerField")),
         KeyBinding::new("cmd-b", BoldSel, Some("Editor")),
         KeyBinding::new("ctrl-b", BoldSel, Some("Editor")),
         KeyBinding::new("cmd-i", ItalicSel, Some("Editor")),
@@ -1327,6 +1329,54 @@ mod tests {
             fs::read_to_string(&current.first).unwrap(),
             "Written by another editor"
         );
+    }
+
+    #[gpui::test]
+    fn copy_and_reload_recover_a_conflict_through_the_notice(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("recover-conflict");
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut view);
+        fs::write(&fixture.first, "Disk revision").unwrap();
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.open_file(fixture.second.clone(), window, cx)
+            });
+        });
+        view.run_until_parked();
+        assert_pending_post_is_open(&mut view, &fixture.first);
+
+        let copy = fixture.dir.join("recovered.md");
+        let button = view.debug_bounds("recovery-copy").unwrap();
+        view.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.simulate_new_path_selection(|_| Some(copy.clone()));
+        view.run_until_parked();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "Pending First post");
+        assert_eq!(fs::read_to_string(&fixture.first).unwrap(), "Disk revision");
+        assert_pending_post_is_open(&mut view, &fixture.first);
+
+        view.simulate_input("Newer ");
+        let reload = view.debug_bounds("recovery-reload").unwrap();
+        view.simulate_click(reload.center(), gpui::Modifiers::none());
+        cx.simulate_prompt_answer("Cancel");
+        view.run_until_parked();
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let editor = root.read(cx).editor.read(cx);
+            assert_eq!(editor.document_body(), "Pending Newer First post");
+            assert!(!editor.current_revision_copied());
+        });
+
+        view.simulate_click(reload.center(), gpui::Modifiers::none());
+        cx.simulate_prompt_answer("Discard Edits and Reload");
+        view.run_until_parked();
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let editor = root.read(cx).editor.read(cx);
+            assert_eq!(editor.document_body(), "Disk revision");
+            assert!(editor.conflict().is_none());
+        });
     }
 
     #[gpui::test]

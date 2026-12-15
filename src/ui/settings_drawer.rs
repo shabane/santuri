@@ -13,7 +13,6 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::Root;
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
 use crate::ui::editor::{Editor, HeaderRevision};
@@ -251,6 +250,16 @@ impl SettingsDrawer {
     fn close(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(root) = self.root.clone() {
             root.update(cx, |root, cx| root.toggle_drawer(cx));
+        }
+    }
+
+    fn save(&mut self, _: &SaveDoc, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(root) = self.root.clone() {
+            root.update(cx, |root, cx| {
+                if let Err(error) = root.save_pending(cx) {
+                    root.report_save_error(error, cx);
+                }
+            });
         }
     }
 
@@ -543,6 +552,7 @@ impl Render for SettingsDrawer {
 
         // Slide-over panel (Stitch: fixed right w-[380px] bg #242424).
         div()
+            .on_action(cx.listener(Self::save))
             .w(px(pt::DRAWER_W))
             .flex_shrink_0()
             .h_full()
