@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{
     Context, Div, Entity, Focusable, KeyDownEvent, Role, Stateful, Window, div, prelude::*, px,
@@ -19,11 +19,20 @@ struct Hit {
 
 pub(super) struct FindBar {
     query: Entity<TextField>,
+    query_value: String,
     replacement: Entity<TextField>,
     replace_mode: bool,
     match_case: bool,
     active: usize,
     notice: Option<String>,
+    cache: RefCell<Option<FindCache>>,
+}
+
+struct FindCache {
+    revision: u64,
+    query: String,
+    match_case: bool,
+    hits: Rc<Vec<Hit>>,
 }
 
 fn literal_matches(text: &str, query: &str, match_case: bool) -> Vec<Range<usize>> {
@@ -91,9 +100,10 @@ impl Editor {
         let query = cx.new(|cx| {
             let mut field = TextField::new("post-search-query", false, cx);
             field.set_placeholder("Find in this post");
-            field.set_on_edit(Box::new(move |_, _, cx| {
+            field.set_on_edit(Box::new(move |text, _, cx| {
                 let _ = editor.update(cx, |editor, cx| {
                     if let Some(bar) = &mut editor.find_bar {
+                        bar.query_value = text.to_owned();
                         bar.active = 0;
                         bar.notice = None;
                     }
@@ -109,23 +119,32 @@ impl Editor {
         });
         self.find_bar = Some(FindBar {
             query: query.clone(),
+            query_value: String::new(),
             replacement,
             replace_mode,
             match_case: false,
             active: 0,
             notice: None,
+            cache: RefCell::new(None),
         });
         window.focus(&query.focus_handle(cx), cx);
         cx.notify();
     }
 
-    fn collect_hits(&self, cx: &gpui::App) -> Vec<Hit> {
+    fn collect_hits(&self) -> Rc<Vec<Hit>> {
         let Some(bar) = &self.find_bar else {
-            return Vec::new();
+            return Rc::new(Vec::new());
         };
-        let query = bar.query.read(cx).text();
+        let query = bar.query_value.as_str();
         if query.is_empty() {
-            return Vec::new();
+            return Rc::new(Vec::new());
+        }
+        if let Some(cache) = bar.cache.borrow().as_ref()
+            && cache.revision == self.content_rev
+            && cache.query == query
+            && cache.match_case == bar.match_case
+        {
+            return Rc::clone(&cache.hits);
         }
         let mut hits: Vec<_> = literal_matches(&self.title, query, bar.match_case)
             .into_iter()
@@ -155,11 +174,19 @@ impl Editor {
                 });
             }
         }
+        let hits = Rc::new(hits);
+        *bar.cache.borrow_mut() = Some(FindCache {
+            revision: self.content_rev,
+            query: query.to_string(),
+            match_case: bar.match_case,
+            hits: Rc::clone(&hits),
+        });
         hits
     }
 
     fn select_find_hit(&mut self, index: usize, cx: &mut Context<Self>) {
-        let hits = self.collect_hits(cx);
+        let hits = self.collect_hits();
+        let index = index.min(hits.len().saturating_sub(1));
         if let Some(hit) = hits.get(index) {
             let line = hit.line.unwrap_or(0);
             let source = if let Some(line) = hit.line {
@@ -182,13 +209,13 @@ impl Editor {
             self.anchor = None;
         }
         if let Some(bar) = &mut self.find_bar {
-            bar.active = index.min(hits.len().saturating_sub(1));
+            bar.active = index;
         }
         cx.notify();
     }
 
     fn move_find(&mut self, previous: bool, cx: &mut Context<Self>) {
-        let count = self.collect_hits(cx).len();
+        let count = self.collect_hits().len();
         if count == 0 {
             return;
         }
@@ -208,7 +235,7 @@ impl Editor {
         let Some(bar) = &self.find_bar else { return };
         let replacement = bar.replacement.read(cx).text().to_string();
         let active = bar.active;
-        let hits = self.collect_hits(cx);
+        let hits = self.collect_hits();
         let selected = if all {
             hits.as_slice()
         } else {
@@ -270,7 +297,7 @@ impl Editor {
         colors: Palette,
     ) -> Option<Stateful<Div>> {
         let find = self.find_bar.as_ref()?;
-        let count = self.collect_hits(cx).len();
+        let count = self.collect_hits().len();
         let index = if count == 0 {
             0
         } else {
@@ -363,6 +390,47 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn persian_find_and_replace_preserve_markup_and_undo(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("post.md");
+        std::fs::write(
+            &path,
+            "+++\ntitle = 'سلام'\n+++\n**سلام** و [سلام](https://example.test/)\n",
+        )
+        .unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(crate::hugo::OpenDoc::load(&path).unwrap(), cx);
+            editor
+        });
+        let window = cx
+            .update(|cx| {
+                crate::bind_shortcuts(cx);
+                let editor = editor.clone();
+                cx.open_window(gpui::WindowOptions::default(), move |_, _| editor)
+            })
+            .await
+            .unwrap();
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-h");
+        cx.simulate_input("سلام");
+        cx.run_until_parked();
+        editor.update(&mut cx, |editor, cx| {
+            assert_eq!(editor.collect_hits().len(), 3);
+            assert_eq!(editor.selected_text(), "سلام");
+            let field = editor.find_bar.as_ref().unwrap().replacement.clone();
+            field.update(cx, |field, _| field.set_text("درود"));
+            editor.apply_find_replace(true, cx);
+            assert_eq!(editor.title, "درود");
+            assert_eq!(editor.lines[0], "**درود** و [درود](https://example.test/)");
+            editor.undo(cx);
+            assert_eq!(editor.title, "سلام");
+            assert_eq!(editor.lines[0], "**سلام** و [سلام](https://example.test/)");
+        });
+    }
 
     #[test]
     fn case_fold_keeps_original_byte_ranges() {

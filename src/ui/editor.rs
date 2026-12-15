@@ -760,7 +760,7 @@ impl Editor {
 
     fn cursor_line_is_image(&self) -> bool {
         let (l, _) = self.cursor;
-        self.field == Field::Body
+        !self.show_markdown && self.field == Field::Body
             && self.lines.get(l).is_some_and(|s| markdown::parse_image_block(s).is_some())
     }
 
@@ -775,9 +775,7 @@ impl Editor {
         let (l, c) = self.cursor;
         // Typing on an image-only line must not corrupt its Markdown.
         // Open a fresh paragraph below the picture instead.
-        if self.field == Field::Body
-            && self.lines.get(l).is_some_and(|s| markdown::parse_image_block(s).is_some())
-        {
+        if self.cursor_line_is_image() {
             let mut parts: Vec<&str> = text.split('\n').collect();
             if parts.len() == 1 {
                 self.lines.insert(l + 1, text.to_string());
@@ -1996,7 +1994,9 @@ impl Editor {
 
     /// True when the source line is exactly one image `![alt](src)`.
     fn image_block(&self, idx: usize) -> Option<(String, String)> {
-        self.lines.get(idx).and_then(|l| markdown::parse_image_block(l))
+        (!self.show_markdown)
+            .then(|| self.lines.get(idx).and_then(|line| markdown::parse_image_block(line)))
+            .flatten()
     }
 
     fn line_view(&self, idx: usize) -> Option<&LineView> {
@@ -2920,7 +2920,7 @@ impl Render for Editor {
             let (_, views) = self.view_cache.as_ref().expect("display views built above");
             let mut all = Vec::with_capacity(self.lines.len());
             for (idx, line) in self.lines.iter().enumerate() {
-                if kinds[idx] == markdown::LineKind::Text
+                if !self.show_markdown && kinds[idx] == markdown::LineKind::Text
                     && markdown::parse_image_block(line).is_some()
                 {
                     all.push(Vec::new());
