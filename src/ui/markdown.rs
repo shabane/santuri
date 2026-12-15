@@ -74,11 +74,13 @@ pub fn headings(lines: &[String]) -> Vec<Heading> {
         }
         let (block, content) = block_content(source);
         if let Block::Heading(level) = block {
+            let view = line_view(source);
+            let text_byte = view.display_to_source(0).max(content.start);
             headings.push(Heading {
                 line,
-                column: source[..content.start].chars().count(),
+                column: source[..text_byte].chars().count(),
                 level,
-                text: line_view(source).display,
+                text: view.display,
             });
             paragraph_start = None;
             continue;
@@ -911,7 +913,14 @@ pub fn image_details(line: &str) -> Option<ImageDetails> {
 }
 
 pub fn image_markdown(alt: &str, src: &str, title: Option<&str>, href: Option<&str>) -> String {
-    let mut body = format_link(alt, src);
+    let mut escaped_alt = String::new();
+    for ch in alt.chars() {
+        if matches!(ch, '\\' | '[' | ']' | '*' | '_' | '`' | '~' | '!' | '&' | '<' | '>') {
+            escaped_alt.push('\\');
+        }
+        escaped_alt.push(ch);
+    }
+    let mut body = format_link(&escaped_alt, src);
     if let Some(title) = title.filter(|title| !title.is_empty()) {
         body.pop();
         body.push_str(" \"");
