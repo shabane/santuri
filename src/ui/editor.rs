@@ -1,4 +1,4 @@
-//! Centered writing canvas — Phase 3: typing + 500ms debounced auto-save.
+//! Centered writing canvas and revisioned background autosave.
 //! Stitch: `docs/pre designed UI/hugo_editor_with_content_tree/code.html`
 //! lines 260-352: `max-w-[720px]`, title `display-lg (42px)`,
 //! body `body-lg (20px/32px)`, placeholder `#6E6E6E`.
@@ -18,19 +18,21 @@ mod find;
 mod outline;
 
 use std::ops::Range;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
+use futures_channel::oneshot;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Div, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, ImageSource, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    SharedString, ShapedLine, Stateful, Style, TextRun, UTF16Selection, Window, div, fill, img,
-    point, prelude::*, px, relative, size, ObjectFit, Resource,
+    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, Point, Resource, ShapedLine, SharedString, Stateful, Style, Task, TextRun,
+    UTF16Selection, Window, div, fill, img, point, prelude::*, px, relative, size,
 };
 
 use crate::Root;
-use crate::hugo::document::DiskSnapshot;
+use crate::hugo::document::{DiskConflict, DiskSnapshot};
 use crate::hugo::{Frontmatter, OpenDoc};
 use crate::{BoldSel, CopySel, CutSel, ItalicSel, PasteSel, RedoDoc, SaveDoc, SelectAll, ToggleMarkdown, UndoDoc};
 use crate::theme::{color::Palette, font, pt, radius, r#type};
@@ -42,8 +44,8 @@ use super::{
     text_field::TextField,
 };
 
-/// Debounce from ADR-004.
-const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
+const SAVE_MAX_DELAY: Duration = Duration::from_millis(750);
 
 /// Fenced code blocks paint tighter and monospaced, like the Hugo output.
 const CODE_FONT_SIZE: f32 = 16.0;
@@ -132,6 +134,26 @@ struct LinkPrompt {
     error: Option<&'static str>,
 }
 
+type SaveResult = Result<(), String>;
+
+struct SaveWrite {
+    revision: u64,
+    worker: JoinHandle<std::io::Result<DiskSnapshot>>,
+    _completion: Task<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeaderRevision {
+    document: u64,
+    header: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentRevision {
+    pub(crate) document: u64,
+    revision: u64,
+}
+
 pub struct Editor {
     root: Option<Entity<Root>>,
     focus: FocusHandle,
@@ -152,8 +174,19 @@ pub struct Editor {
     vertical_x: Option<Pixels>,
     caret_affinity: Option<(RowKey, Pixels)>,
     dirty: bool,
-    save_blocked: bool,
-    save_seq: u64,
+    document: u64,
+    revision: u64,
+    header_revision: u64,
+    original_body: String,
+    original_lines: String,
+    save_error: Option<String>,
+    conflict: Option<String>,
+    copied_revision: Option<DocumentRevision>,
+    pending_since: Option<Instant>,
+    save_deadline: Option<Instant>,
+    save_timer: Option<Task<()>>,
+    save_write: Option<SaveWrite>,
+    save_waiters: Vec<(u64, oneshot::Sender<SaveResult>)>,
     focus_needed: bool,
     /// Show raw markdown markers instead of hiding them.
     show_markdown: bool,
@@ -209,8 +242,19 @@ impl Editor {
             vertical_x: None,
             caret_affinity: None,
             dirty: false,
-            save_blocked: false,
-            save_seq: 0,
+            document: 0,
+            revision: 0,
+            header_revision: 0,
+            original_body: String::new(),
+            original_lines: String::new(),
+            save_error: None,
+            conflict: None,
+            copied_revision: None,
+            pending_since: None,
+            save_deadline: None,
+            save_timer: None,
+            save_write: None,
+            save_waiters: Vec::new(),
             focus_needed: false,
             show_markdown: false,
             inserter_open: false,
@@ -260,6 +304,8 @@ impl Editor {
         self.fm = doc.fm;
         self.title_cursor = doc.title.chars().count();
         self.title = doc.title;
+        self.original_lines = lines.join("\n");
+        self.original_body = doc.body;
         self.lines = lines;
         self.cursor = (0, 0);
         self.anchor = None;
@@ -268,8 +314,17 @@ impl Editor {
         self.vertical_x = None;
         self.caret_affinity = None;
         self.dirty = false;
-        self.save_blocked = false;
-        self.save_seq = self.save_seq.wrapping_add(1);
+        debug_assert!(self.save_write.is_none());
+        self.document += 1;
+        self.revision = 0;
+        self.header_revision = 0;
+        self.save_timer = None;
+        self.pending_since = None;
+        self.save_deadline = None;
+        self.save_error = None;
+        self.conflict = None;
+        self.copied_revision = None;
+        self.save_waiters.clear();
         self.focus_needed = true;
         self.history.clear();
         self.h_idx = 0;
@@ -285,7 +340,8 @@ impl Editor {
     pub(crate) fn clear_document(&mut self, cx: &mut Context<Self>) {
         let mut empty = Self::new(cx);
         empty.root = self.root.take();
-        empty.save_seq = self.save_seq.wrapping_add(1);
+        debug_assert!(self.save_write.is_none());
+        empty.document = self.document + 1;
         empty.show_markdown = self.show_markdown;
         *self = empty;
         cx.notify();
@@ -307,6 +363,9 @@ impl Editor {
         } else {
             snap.lines
         };
+        if self.fm.source() != snap.fm.source() || self.fm.has_header() != snap.fm.has_header() {
+            self.header_revision += 1;
+        }
         self.fm = snap.fm;
         self.cursor = (0, 0);
         self.anchor = None;
@@ -379,7 +438,7 @@ impl Editor {
         if self.path.is_none() {
             return "No file".to_string();
         }
-        if self.save_blocked {
+        if self.conflict.is_some() || self.save_error.is_some() {
             "Save blocked".to_string()
         } else if self.dirty {
             "Saving…".to_string()
@@ -1475,68 +1534,105 @@ impl Editor {
         self.fm.extra_keys()
     }
 
-    /// Write one front-matter field from the settings drawer.
-    /// `tags` is comma-separated; everything else is a plain string.
-    pub fn set_fm_field(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
-        if self.path.is_none() {
-            return;
+    pub(super) fn header_revision(&self) -> HeaderRevision {
+        HeaderRevision {
+            document: self.document,
+            header: self.header_revision,
         }
-        self.checkpoint(OpKind::Type);
-        if key == "tags" {
-            let tags: Vec<String> = value
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            self.fm.set_list("tags", &tags);
-        } else {
-            self.fm.set_str(key, value);
-        }
-        self.after_edit(cx);
     }
 
-    pub fn toggle_draft(&mut self, cx: &mut Context<Self>) {
-        if self.path.is_none() {
-            return;
+    pub(super) fn fm_source(&self) -> &str {
+        self.fm.source()
+    }
+
+    pub(super) fn apply_fm_source(
+        &mut self,
+        revision: HeaderRevision,
+        source: &str,
+        cx: &mut Context<Self>,
+    ) -> SaveResult {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or("Open a post to edit its front matter.")?;
+        if self.header_revision() != revision {
+            return Err(
+                "The front matter changed. Copy your edits before reopening the source field."
+                    .into(),
+            );
         }
+        if self.fm.source() == source {
+            return Ok(());
+        }
+        let updated = self
+            .fm
+            .with_source(source)
+            .map_err(|error| error.to_string())?;
+        let title = OpenDoc::display_title(path, &updated);
         self.checkpoint(OpKind::Structural);
-        let cur = self.fm.get_bool("draft").unwrap_or(false);
-        self.fm.set_bool("draft", !cur);
-        self.after_edit(cx);
+        self.title = title;
+        self.title_cursor = self.title.chars().count();
+        self.commit_front_matter(updated, cx);
+        Ok(())
     }
 
-    /// Publish: `draft = false` + immediate save. Returns the save result;
-    /// the caller (always `Root::publish`, which already holds Root)
-    /// refreshes and surfaces errors itself to avoid nested `root.update`.
-    pub fn publish(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.save(true, cx)
-    }
-
-    /// Shared post-save step for contexts that do NOT already hold Root
-    /// (autosave tick, manual save action): refresh the tree / show errors.
-    fn after_saved(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
-        match result {
-            Ok(()) => {
-                if let Some(root) = self.root.clone() {
-                    root.update(cx, |root, cx| {
-                        root.refresh_files();
-                        cx.notify();
-                    });
-                }
-            }
-            Err(msg) => {
-                if let Some(root) = self.root.clone() {
-                    root.update(cx, |root, cx| root.add_notice(msg, cx));
-                }
-            }
+    /// Write one front-matter field from the settings drawer.
+    pub(super) fn set_fm_field(
+        &mut self,
+        key: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> SaveResult {
+        if self.path.is_none() {
+            return Ok(());
         }
+        let mut updated = self.fm.clone();
+        if matches!(key, "tags" | "categories") {
+            let values = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            updated
+                .set_list(key, &values)
+                .map_err(|error| error.to_string())?;
+        } else {
+            updated
+                .set_str(key, value)
+                .map_err(|error| error.to_string())?;
+        }
+        if updated.source() != self.fm.source() {
+            self.checkpoint(OpKind::Type);
+            self.commit_front_matter(updated, cx);
+        }
+        Ok(())
+    }
+
+    pub(super) fn toggle_draft(&mut self, cx: &mut Context<Self>) -> SaveResult {
+        if self.path.is_none() {
+            return Ok(());
+        }
+        let mut updated = self.fm.clone();
+        updated
+            .set_bool("draft", !self.fm_draft())
+            .map_err(|error| error.to_string())?;
+        self.checkpoint(OpKind::Structural);
+        self.commit_front_matter(updated, cx);
+        Ok(())
+    }
+
+    fn commit_front_matter(&mut self, updated: Frontmatter, cx: &mut Context<Self>) {
+        self.fm = updated;
+        self.header_revision += 1;
+        self.after_edit(cx);
     }
 
     // ---------- keymap actions (Phase 6) ----------
 
     fn do_save(&mut self, _: &SaveDoc, _: &mut Window, cx: &mut Context<Self>) {
         let result = self.save_now(cx);
-        self.after_saved(result, cx);
+        self.report_write(result, cx);
     }
 
     fn do_bold(&mut self, _: &BoldSel, _: &mut Window, cx: &mut Context<Self>) {
@@ -1629,9 +1725,27 @@ impl Editor {
     // ---------- save ----------
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
-        if self.path.is_none() {
+        let Some(path) = self.path.as_ref() else {
             cx.notify();
             return;
+        };
+        let current_title = OpenDoc::display_title(path, &self.fm);
+        if self.title != current_title {
+            if let Err(error) = self.fm.set_str("title", &self.title) {
+                self.title = current_title;
+                self.title_cursor = self.title_cursor.min(self.title.chars().count());
+                self.anchor = None;
+                self.marked = None;
+                let root = self.root.clone();
+                cx.defer(move |cx| {
+                    if let Some(root) = root {
+                        root.update(cx, |root, cx| root.add_notice(error.to_string(), cx));
+                    }
+                });
+                cx.notify();
+                return;
+            }
+            self.header_revision += 1;
         }
         self.link_prompt = None;
         self.dirty = true;
@@ -1640,70 +1754,224 @@ impl Editor {
         self.content_rev = self.content_rev.wrapping_add(1);
         self.view_cache = None;
         self.wrap_cache = None;
-        self.save_seq = self.save_seq.wrapping_add(1);
-        let seq = self.save_seq;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DEBOUNCE).await;
-            let _ = this.update(cx, |editor, cx| editor.autosave_tick(seq, cx));
-            Ok::<(), std::convert::Infallible>(())
-        })
-        .detach_and_log_err(cx);
+        self.revision += 1;
+        if self.conflict.is_none() {
+            let now = Instant::now();
+            let first = *self.pending_since.get_or_insert(now);
+            self.save_deadline = Some((now + SAVE_DEBOUNCE).min(first + SAVE_MAX_DELAY));
+            self.schedule_save(cx);
+        }
         cx.notify();
     }
 
-    fn autosave_tick(&mut self, seq: u64, cx: &mut Context<Self>) {
-        if seq == self.save_seq && self.dirty {
-            let result = self.save_now(cx);
-            self.after_saved(result, cx);
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if self.save_write.is_some() || self.conflict.is_some() {
+            return;
+        }
+        let Some(deadline) = self.save_deadline else {
+            return;
+        };
+        let delay = deadline.saturating_duration_since(Instant::now());
+        let document = self.document;
+        let revision = self.revision;
+        self.save_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |editor, cx| {
+                if editor.document == document && editor.revision == revision {
+                    if let Err(error) = editor.start_save(cx) {
+                        editor.report_write(Err(error), cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    pub(crate) fn document_revision(&self) -> DocumentRevision {
+        DocumentRevision {
+            document: self.document,
+            revision: self.revision,
         }
     }
 
-    /// Write the file now. Returns `Ok` on success, `Err(message)` on
-    /// failure (caller surfaces it; never touches `Root` here — nested
-    /// `root.update` inside an outer `root.update`, e.g. via Publish,
-    /// panics in GPUI's entity map).
-    pub(crate) fn save_now(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.save(false, cx)
+    pub(crate) fn conflict(&self) -> Option<&str> {
+        self.conflict.as_deref()
     }
 
-    fn save(&mut self, publish: bool, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(path) = self.path.clone() else {
+    pub(crate) fn current_revision_copied(&self) -> bool {
+        self.copied_revision == Some(self.document_revision())
+    }
+
+    pub(crate) fn record_copy(&mut self, copied: DocumentRevision, cx: &mut Context<Self>) {
+        if self.conflict.is_some() && self.document == copied.document {
+            self.copied_revision = Some(copied);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn snapshot_document(&self) -> Option<OpenDoc> {
+        let lines = self.lines.join("\n");
+        let body = if lines == self.original_lines {
+            self.original_body.clone()
+        } else {
+            lines
+        };
+        Some(OpenDoc {
+            path: self.path.clone()?,
+            body,
+            title: self.title.clone(),
+            fm: self.fm.clone(),
+            disk: self.disk.clone(),
+        })
+    }
+
+    fn start_save(&mut self, cx: &mut Context<Self>) -> SaveResult {
+        if let Some(error) = &self.conflict {
+            return Err(error.clone());
+        }
+        if !self.dirty || self.save_write.is_some() {
+            return Ok(());
+        }
+        let Some(mut doc) = self.snapshot_document() else {
             return Ok(());
         };
-        // `OpenDoc::serialize` writes `self.title` back into front matter,
-        // so theme fields we never touched round-trip untouched.
-        let mut doc = OpenDoc {
-            path: path.clone(),
-            fm: self.fm.clone(),
-            has_fm: true,
-            title: self.title.clone(),
-            body: self.lines.join("\n"),
-            disk: self.disk.clone(),
-        };
-        if publish {
-            doc.fm.set_bool("draft", false);
-        }
-        match doc.save() {
-            Ok(()) => {
-                if publish {
-                    self.checkpoint(OpKind::Structural);
-                    self.fm = doc.fm;
+        self.save_timer = None;
+        self.pending_since = None;
+        self.save_deadline = None;
+        self.save_error = None;
+        let revision = self.revision;
+        let document = self.document;
+        let (signal, complete) = oneshot::channel();
+        // Synchronous guards may join this thread while GPUI's foreground
+        // executor is occupied. No part of the write depends on that executor.
+        let worker = thread::Builder::new()
+            .name("santuri-save".into())
+            .spawn(move || {
+                let result = doc.save().map(|()| doc.disk);
+                let _ = signal.send(());
+                result
+            })
+            .map_err(|error| {
+                let error = format!("Could not start saving: {error}");
+                self.save_error = Some(error.clone());
+                self.resolve_save_waiters(revision, &Err(error.clone()));
+                error
+            })?;
+        let completion = cx.spawn(async move |this, cx| {
+            let _ = complete.await;
+            let _ = this.update(cx, |editor, cx| {
+                if editor.document == document
+                    && editor
+                        .save_write
+                        .as_ref()
+                        .is_some_and(|write| write.revision == revision)
+                {
+                    let result = editor.finish_save(cx);
+                    let succeeded = result.is_ok();
+                    editor.report_write(result, cx);
+                    if succeeded {
+                        if editor.save_waiters.is_empty() {
+                            editor.schedule_save(cx);
+                        } else if let Err(error) = editor.start_save(cx) {
+                            editor.report_write(Err(error), cx);
+                        }
+                    }
                 }
-                self.disk = doc.disk;
-                self.dirty = false;
-                self.save_blocked = false;
-                cx.notify();
+            });
+        });
+        self.save_write = Some(SaveWrite {
+            revision,
+            worker,
+            _completion: completion,
+        });
+        cx.notify();
+        Ok(())
+    }
+
+    fn finish_save(&mut self, cx: &mut Context<Self>) -> SaveResult {
+        let Some(write) = self.save_write.take() else {
+            return Ok(());
+        };
+        let result = match write.worker.join() {
+            Ok(Ok(disk)) => {
+                self.disk = disk;
+                self.dirty = self.revision != write.revision;
+                self.save_error = None;
                 Ok(())
             }
-            Err(err) => {
-                self.save_blocked = true;
-                cx.notify();
-                Err(format!("Could not save {}: {err}", path.display()))
+            result => {
+                let (detail, conflict) = match result {
+                    Ok(Err(error)) => (
+                        error.to_string(),
+                        error
+                            .get_ref()
+                            .is_some_and(|error| error.is::<DiskConflict>()),
+                    ),
+                    Err(_) => ("The save worker stopped unexpectedly".into(), false),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                let path = self
+                    .path
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new("post"));
+                let error = format!("Could not save {}: {detail}", path.display());
+                self.save_error = Some(error.clone());
+                if conflict {
+                    self.conflict = Some(error.clone());
+                }
+                Err(error)
             }
+        };
+        self.resolve_save_waiters(write.revision, &result);
+        cx.notify();
+        result
+    }
+
+    fn resolve_save_waiters(&mut self, through: u64, result: &SaveResult) {
+        let mut pending = Vec::new();
+        for (revision, sender) in self.save_waiters.drain(..) {
+            if result.is_err() || revision <= through {
+                let _ = sender.send(result.clone());
+            } else {
+                pending.push((revision, sender));
+            }
+        }
+        self.save_waiters = pending;
+    }
+
+    fn report_write(&self, result: SaveResult, cx: &mut Context<Self>) {
+        if let Some(root) = self.root.clone() {
+            cx.defer(move |cx| {
+                root.update(cx, |root, cx| match result {
+                    Ok(()) => {
+                        root.refresh_files();
+                        cx.notify();
+                    }
+                    Err(error) => root.report_save_error(error, cx),
+                });
+            });
         }
     }
 
-    /// Bump the render cache revision (all mutations funnel through here).
+    pub(crate) fn flush_async(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<SaveResult> {
+        let (sender, receiver) = oneshot::channel();
+        if let Some(error) = &self.conflict {
+            let _ = sender.send(Err(error.clone()));
+        } else if !self.dirty {
+            let _ = sender.send(Ok(()));
+        } else {
+            self.save_waiters.push((self.revision, sender));
+            // A start failure resolves the registered waiters as well.
+            let _ = self.start_save(cx);
+        }
+        receiver
+    }
+
+    /// Synchronous guard for navigation and the platform close callback.
+    pub(crate) fn save_now(&mut self, cx: &mut Context<Self>) -> SaveResult {
+        self.finish_save(cx)?;
+        self.start_save(cx)?;
+        self.finish_save(cx)
+    }
 
     // ---------- render helpers (mouse hit-testing) ----------
 
@@ -3627,9 +3895,7 @@ mod ui_key_tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     #[gpui::test]
-    fn failed_publish_keeps_a_pending_draft_unpublished_when_autosave_retries(
-        cx: &mut TestAppContext,
-    ) {
+    fn conflicting_draft_and_body_edits_remain_pending(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("post.md");
         let original = "+++\ntitle = \"T\"\ndraft = true\n+++\nOriginal";
@@ -3643,23 +3909,97 @@ mod ui_key_tests {
         editor.update(cx, |editor, cx| {
             editor.lines[0] = "Unsaved".into();
             editor.after_edit(cx);
+            editor.toggle_draft(cx).unwrap();
             std::fs::write(&path, "External edit").unwrap();
-            assert!(editor.publish(cx).is_err());
-            assert!(editor.fm_draft());
+            assert!(editor.save_now(cx).is_err());
+            assert!(!editor.fm_draft());
             assert!(editor.is_dirty());
             assert_eq!(editor.status_text(), "Save blocked");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "External edit");
 
-            editor.autosave_tick(editor.save_seq, cx);
-            assert!(editor.is_dirty());
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "External edit");
-
             std::fs::write(&path, original).unwrap();
-            editor.autosave_tick(editor.save_seq, cx);
-            assert!(!editor.is_dirty());
-            let saved = OpenDoc::load(&path).unwrap();
+            assert!(editor.save_now(cx).is_err());
+            assert!(editor.is_dirty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            let copy = dir.path().join("copy.md");
+            editor
+                .snapshot_document()
+                .unwrap()
+                .save_copy(&copy)
+                .unwrap();
+            let saved = OpenDoc::load(&copy).unwrap();
             assert_eq!(saved.body, "Unsaved");
-            assert_eq!(saved.fm.get_bool("draft"), Some(true));
+            assert_eq!(saved.fm.get_bool("draft"), Some(false));
+        });
+    }
+
+    #[gpui::test]
+    fn a_completed_write_leaves_newer_edits_pending(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revision.md");
+        std::fs::write(&path, "Original\n").unwrap();
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor
+        });
+        editor.update(cx, |editor, cx| {
+            editor.lines[0] = "First revision".into();
+            editor.after_edit(cx);
+            let mut first = editor.flush_async(cx);
+            editor.lines[0] = "Latest revision".into();
+            editor.after_edit(cx);
+            let mut latest = editor.flush_async(cx);
+
+            editor.finish_save(cx).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "First revision");
+            assert_eq!(first.try_recv(), Ok(Some(Ok(()))));
+            assert_eq!(latest.try_recv(), Ok(None));
+            assert!(editor.is_dirty());
+            assert_eq!(editor.status_text(), "Saving…");
+
+            editor.save_now(cx).unwrap();
+            assert_eq!(latest.try_recv(), Ok(Some(Ok(()))));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "Latest revision");
+            assert_eq!(editor.status_text(), "Saved");
+        });
+    }
+
+    #[gpui::test]
+    fn source_apply_validates_tracks_the_header_revision_and_undoes_in_one_step(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.md");
+        let original = "---\r\ntitle: 'Before' # keep\r\n---\r\n\r\nBody\r\n";
+        std::fs::write(&path, original).unwrap();
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor
+        });
+        editor.update(cx, |editor, cx| {
+            let start = editor.header_revision();
+            assert!(editor.apply_fm_source(start, "title: [", cx).is_err());
+            assert!(!editor.is_dirty());
+            assert_eq!(editor.title, "Before");
+
+            let source = "title: After\r\ncustom: [one, two]\r\n";
+            editor.apply_fm_source(start, source, cx).unwrap();
+            assert_eq!(editor.title, "After");
+            assert_eq!(editor.fm_extra()[0].0, "custom");
+            assert!(editor.apply_fm_source(start, "title: Stale", cx).is_err());
+            editor.save_now(cx).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("---\r\n{source}---\r\n\r\nBody\r\n")
+            );
+            editor.undo(cx);
+            editor.save_now(cx).unwrap();
+            assert_eq!(editor.title, "Before");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         });
     }
 

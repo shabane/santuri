@@ -23,6 +23,7 @@ pub struct TextField {
     id: &'static str,
     monospace: bool,
     visible_rows: usize,
+    multiline: bool,
     tag_icon: bool,
     focus: FocusHandle,
     text: String,
@@ -42,6 +43,7 @@ impl TextField {
             id,
             monospace,
             visible_rows: 1,
+            multiline: false,
             tag_icon: false,
             focus: cx.focus_handle(),
             text: String::new(),
@@ -57,6 +59,18 @@ impl TextField {
 
     pub fn set_visible_rows(&mut self, rows: usize) {
         self.visible_rows = rows;
+    }
+
+    pub fn allow_newlines(&mut self) {
+        self.multiline = true;
+    }
+
+    fn input_text(&self, text: &str) -> String {
+        if self.multiline {
+            text.to_owned()
+        } else {
+            text.replace(['\r', '\n'], "")
+        }
     }
 
     pub fn show_tag_icon(&mut self) {
@@ -193,14 +207,55 @@ impl TextField {
                 let text = cx
                     .read_from_clipboard()
                     .and_then(|item| item.text())
-                    .unwrap_or_default()
-                    .replace(['\r', '\n'], "");
+                    .unwrap_or_default();
+                let text = self.input_text(&text);
                 if !text.is_empty() {
                     self.edit(selection, &text, window, cx);
                 }
             }
+            "enter" if self.multiline => {
+                let ending = if self.text.contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                self.edit(selection, ending, window, cx);
+            }
+            "up" | "down" if self.multiline => {
+                let before = &self.text[..self.cursor];
+                let start = before.rfind('\n').map_or(0, |end| end + 1);
+                let column = self.text[start..self.cursor].chars().count();
+                let target = if key == "up" {
+                    (start > 0).then(|| self.text[..start - 1].rfind('\n').map_or(0, |at| at + 1))
+                } else {
+                    self.text[self.cursor..]
+                        .find('\n')
+                        .map(|at| self.cursor + at + 1)
+                };
+                if let Some(start) = target {
+                    let line = self.text[start..]
+                        .split('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches('\r');
+                    self.move_caret(start + split_at(line, column).0.len(), mods.shift, cx);
+                }
+            }
             "left" | "right" | "home" | "end" if !mods.alt || word => {
                 let cursor = match key {
+                    "home" if self.multiline && !primary => {
+                        self.text[..self.cursor].rfind('\n').map_or(0, |at| at + 1)
+                    }
+                    "end" if self.multiline && !primary => {
+                        let tail = &self.text[self.cursor..];
+                        self.cursor
+                            + tail
+                                .split('\n')
+                                .next()
+                                .unwrap_or_default()
+                                .trim_end_matches('\r')
+                                .len()
+                    }
                     "home" => 0,
                     "end" => self.text.len(),
                     _ => {
@@ -450,7 +505,7 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let range = self.replacement_range(range_utf16);
-        let new_text = new_text.replace(['\r', '\n'], "");
+        let new_text = self.input_text(new_text);
         self.edit(range, &new_text, window, cx);
     }
 
@@ -464,7 +519,7 @@ impl EntityInputHandler for TextField {
     ) {
         let range = self.replacement_range(range_utf16);
         let start = range.start;
-        let new_text = new_text.replace(['\r', '\n'], "");
+        let new_text = self.input_text(new_text);
         let end = start + new_text.len();
         self.text.replace_range(range, &new_text);
         self.marked = (start != end).then_some(start..end);
@@ -565,8 +620,8 @@ impl Element for FieldRow {
         let style = window.text_style();
         let line_height = window.line_height();
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let text = field.text.replace(['\r', '\n'], " ");
-        let rtl = is_rtl_line(&text);
+        let text = field.text.as_str();
+        let rtl = !field.multiline && is_rtl_line(text);
         let system = window.text_system();
         let base_run = TextRun {
             len: text.len(),
@@ -608,9 +663,24 @@ impl Element for FieldRow {
                 rtl,
             )
         };
-        let whole = shape(0, text.len());
-        let rows = if field.visible_rows > 1 {
-            Editor::split_rows(&whole, bounds.size.width, |start, end| {
+        let rows = if field.multiline {
+            let mut start = 0;
+            text.split('\n')
+                .flat_map(|line| {
+                    let end = start + line.trim_end_matches('\r').len();
+                    let parts =
+                        Editor::split_rows(&shape(start, end), bounds.size.width, |a, b| {
+                            shape(start + a, start + b).width()
+                        });
+                    let line_start = start;
+                    start += line.len() + 1;
+                    parts
+                        .into_iter()
+                        .map(move |(a, b)| (line_start + a, line_start + b))
+                })
+                .collect()
+        } else if field.visible_rows > 1 {
+            Editor::split_rows(&shape(0, text.len()), bounds.size.width, |start, end| {
                 shape(start, end).width()
             })
         } else {
@@ -627,13 +697,10 @@ impl Element for FieldRow {
             .skip(first)
             .take(field.visible_rows)
             .map(|(index, (start, end))| {
-                let shaped = if start == 0 && end == text.len() {
-                    whole.clone()
-                } else {
-                    shape(start, end)
-                };
+                let shaped = shape(start, end);
                 let paint = bidi::shaped_visual_pieces_in_paragraph(&shaped, Some(rtl));
-                let cursor_x = (index == active).then(|| bidi::caret_x(&paint.vrow, byte - start));
+                let cursor_x = (index == active)
+                    .then(|| bidi::caret_x(&paint.vrow, byte.clamp(start, end) - start));
                 let gap = bounds.size.width - paint.vrow.width;
                 let mut offset = if rtl { gap.max(px(0.0)) } else { px(0.0) };
                 if field.visible_rows == 1

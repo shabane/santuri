@@ -17,15 +17,22 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, Entity, IntoElement, KeyBinding, PathPromptOptions, QuitMode, Task,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    App, Bounds, ClickEvent, Context, Div, Entity, IntoElement, KeyBinding, PathPromptOptions,
+    PromptLevel, QuitMode, Role, Task, Window, WindowBounds, WindowOptions, actions, div,
+    prelude::*, px, size,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use hugo::{
     FileEntry, HugoProject, HugoServer, OpenDoc, detect_project, open_browser, scan_content,
 };
-use ui::{editor::Editor, settings_drawer::SettingsDrawer, sidebar::Sidebar, top_bar::TopBar};
+use theme::{color::Palette, pt, radius, r#type::TextTokens};
+use ui::{
+    editor::{DocumentRevision, Editor},
+    settings_drawer::SettingsDrawer,
+    sidebar::Sidebar,
+    top_bar::TopBar,
+};
 
 actions!(
     santuri,
@@ -44,6 +51,7 @@ actions!(
         OpenProject,
         FindInPost,
         ReplaceInPost,
+        CloseEditor,
     ]
 );
 
@@ -64,6 +72,10 @@ pub struct Root {
     editor: Entity<Editor>,
     drawer: Entity<SettingsDrawer>,
     preview: Option<Preview>,
+    preview_save: Option<Task<()>>,
+    recovery_copy: Option<Task<()>>,
+    recovery_reload: Option<Task<()>>,
+    pending_leave: Option<LeaveRequest>,
     pending_preview_cleanup: Vec<mpsc::Receiver<()>>,
     project_picker: Option<Task<()>>,
     content_watch: Option<(RecommendedWatcher, Task<()>)>,
@@ -73,6 +85,22 @@ pub struct Root {
 enum NewEntryKind {
     File,
     Folder,
+}
+
+enum LeaveAction {
+    Open(PathBuf),
+    Project(HugoProject),
+    Create {
+        path: PathBuf,
+        site_root: PathBuf,
+        name: String,
+    },
+    Close,
+}
+
+struct LeaveRequest {
+    action: LeaveAction,
+    revision: DocumentRevision,
 }
 
 struct Preview {
@@ -118,6 +146,10 @@ impl Root {
             editor,
             drawer,
             preview: None,
+            preview_save: None,
+            recovery_copy: None,
+            recovery_reload: None,
+            pending_leave: None,
             pending_preview_cleanup: Vec::new(),
             project_picker: None,
             content_watch: None,
@@ -150,6 +182,7 @@ impl Root {
         self.top_bar.update(cx, |c, _| c.set_root(this.clone()));
         self.sidebar.update(cx, |c, _| c.set_root(this.clone()));
         self.editor.update(cx, |c, _| c.set_root(this.clone()));
+        cx.observe(&self.editor, |_, _, cx| cx.notify()).detach();
         let editor = self.editor.clone();
         self.drawer
             .update(cx, |c, cx| c.set_wiring(this, editor, cx));
@@ -157,7 +190,7 @@ impl Root {
     }
 
     fn prepare_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.flush_pending_save(cx) {
+        if !self.can_leave(LeaveAction::Close, cx) {
             return false;
         }
         self.stop_project_tasks();
@@ -168,6 +201,7 @@ impl Root {
         self.project_picker = None;
         self.content_watch = None;
         self.preview = None;
+        self.preview_save = None;
     }
 
     fn watch_content(&mut self, cx: &mut Context<Self>) {
@@ -308,10 +342,15 @@ impl Root {
             .site
             .as_ref()
             .is_some_and(|current| current.root == site.root)
-            || !self.flush_pending_save(cx)
         {
             return;
         }
+        if self.can_leave(LeaveAction::Project(site.clone()), cx) {
+            self.activate_project(site, cx);
+        }
+    }
+
+    fn activate_project(&mut self, site: HugoProject, cx: &mut Context<Self>) {
         self.stop_project_tasks();
         self.site = Some(site);
         self.selected = None;
@@ -381,6 +420,26 @@ impl Root {
     /// live URL in the system browser (ADR-003). Start failures surface
     /// as a dismissible notice instead of failing silently.
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_save = None;
+        let requested = self.editor.read(cx).document_revision();
+        let save = self.editor.update(cx, Editor::flush_async);
+        self.preview_save = Some(cx.spawn(async move |this, cx| {
+            let result = save.await;
+            let _ = this.update(cx, |root, cx| {
+                root.preview_save = None;
+                if root.editor.read(cx).document_revision().document != requested.document {
+                    return;
+                }
+                match result {
+                    Ok(Ok(())) => root.preview_after_save(cx),
+                    Ok(Err(error)) => root.report_save_error(error, cx),
+                    Err(_) => {}
+                }
+            });
+        }));
+    }
+
+    fn preview_after_save(&mut self, cx: &mut Context<Self>) {
         if self.preview_starting() {
             return;
         }
@@ -494,18 +553,6 @@ impl Root {
         .detach();
     }
 
-    /// Publish button: `draft = false` + immediate save. Refreshes and
-    /// surfaces errors inline (already inside `root.update`, so no nested
-    /// entity updates — those panic in GPUI's entity map).
-    fn publish(&mut self, cx: &mut Context<Self>) {
-        let result = self.editor.update(cx, |ed, cx| ed.publish(cx));
-        match result {
-            Ok(()) => self.refresh_files(),
-            Err(msg) => self.add_notice(msg, cx),
-        }
-        cx.notify();
-    }
-
     fn refresh_files(&mut self) {
         if let Some(site) = &self.site {
             (self.files, self.folders) = scan_content(site);
@@ -521,20 +568,38 @@ impl Root {
         Ok(())
     }
 
-    fn flush_pending_save(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Err(message) = self.save_pending(cx) {
+    fn report_save_error(&mut self, message: String, cx: &mut Context<Self>) {
+        if self.editor.read(cx).conflict().is_none() {
             self.add_notice(message, cx);
+        }
+        cx.notify();
+    }
+
+    fn can_leave(&mut self, action: LeaveAction, cx: &mut Context<Self>) -> bool {
+        if let Err(message) = self.save_pending(cx) {
+            let editor = self.editor.read(cx);
+            if editor.conflict().is_some() {
+                self.pending_leave = Some(LeaveRequest {
+                    action,
+                    revision: editor.document_revision(),
+                });
+                cx.notify();
+            } else {
+                self.report_save_error(message, cx);
+            }
             return false;
         }
         true
     }
 
-    /// Open a file: load front matter + body into the editor.
+    /// Open a file through the same save guard as project switching and close.
     pub fn open_file(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.flush_pending_save(cx) {
+        if self.selected.as_ref() == Some(&path) {
             return;
         }
-        self.load_document(path, cx);
+        if self.can_leave(LeaveAction::Open(path.clone()), cx) {
+            self.load_document(path, cx);
+        }
     }
 
     fn load_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -548,6 +613,8 @@ impl Root {
 
     fn set_document(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
         self.selected = Some(doc.path.clone());
+        self.pending_leave = None;
+        self.preview_save = None;
         self.editor.update(cx, |editor, cx| editor.open(doc, cx));
         cx.notify();
     }
@@ -597,16 +664,264 @@ impl Root {
                 } else {
                     path.set_file_name(format!("{name}.md"));
                 }
-                self.save_pending(cx)?;
-                let title = path.file_stem().unwrap_or_default().to_string_lossy();
-                let mut doc = OpenDoc::blank(&path, &site_root, &title);
-                doc.save().map_err(create_error)?;
-                self.set_document(doc, cx);
+                if let Err(message) = self.save_pending(cx) {
+                    let editor = self.editor.read(cx);
+                    if editor.conflict().is_some() {
+                        self.pending_leave = Some(LeaveRequest {
+                            action: LeaveAction::Create {
+                                path,
+                                site_root,
+                                name: name.into(),
+                            },
+                            revision: editor.document_revision(),
+                        });
+                        cx.notify();
+                        return Ok(());
+                    }
+                    return Err(message);
+                }
+                self.create_post(&path, &site_root, name, cx)?;
             }
         }
         self.refresh_files();
         cx.notify();
         Ok(())
+    }
+
+    fn create_post(
+        &mut self,
+        path: &Path,
+        site_root: &Path,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let title = path.file_stem().unwrap_or_default().to_string_lossy();
+        let create_error = |error| format!("Could not create {name}: {error}");
+        let mut doc = OpenDoc::blank(path, site_root, &title).map_err(create_error)?;
+        doc.save().map_err(create_error)?;
+        self.set_document(doc, cx);
+        Ok(())
+    }
+
+    fn save_recovery_copy(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.recovery_copy.is_some() {
+            return;
+        }
+        let editor = self.editor.read(cx);
+        let Some(path) = editor.doc_path() else {
+            return;
+        };
+        let revision = editor.document_revision();
+        let directory = path.parent().unwrap_or(Path::new("."));
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let response = cx.prompt_for_new_path(directory, Some(&format!("{stem}-copy.md")));
+        self.recovery_copy = Some(cx.spawn(async move |this, cx| {
+            let selected = response.await;
+            let result = match selected {
+                Ok(Ok(Some(path))) => {
+                    let snapshot = this
+                        .update(cx, |root, cx| {
+                            let editor = root.editor.read(cx);
+                            let current = editor.document_revision();
+                            (editor.conflict().is_some() && current.document == revision.document)
+                                .then(|| editor.snapshot_document().map(|doc| (current, doc)))
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some((revision, doc)) = snapshot {
+                        cx.background_executor()
+                            .spawn(async move {
+                                doc.save_copy(&path)
+                                    .map(|()| Some((revision, path.clone())))
+                                    .map_err(|error| {
+                                        format!(
+                                            "Could not save a copy to {}: {error}",
+                                            path.display()
+                                        )
+                                    })
+                            })
+                            .await
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(format!("Could not open the save picker: {error}")),
+                Err(_) => Err("The save picker did not return a result.".into()),
+            };
+            let _ = this.update(cx, |root, cx| {
+                root.recovery_copy = None;
+                match result {
+                    Ok(Some((revision, path))) => {
+                        root.editor
+                            .update(cx, |editor, cx| editor.record_copy(revision, cx));
+                        root.add_notice(format!("Copy saved to {}", path.display()), cx);
+                    }
+                    Ok(None) => {}
+                    Err(error) => root.add_notice(error, cx),
+                }
+            });
+        }));
+    }
+
+    fn reload_recovery(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recovery_reload.is_some() {
+            return;
+        }
+        let editor = self.editor.read(cx);
+        let revision = editor.document_revision();
+        if editor.current_revision_copied() {
+            self.load_document_from_disk(cx);
+            return;
+        }
+        let response = window.prompt(
+            PromptLevel::Warning,
+            "Reload from disk?",
+            Some("The open post has edits that have not been saved to a copy."),
+            &["Cancel", "Discard Edits and Reload"],
+            cx,
+        );
+        self.recovery_reload = Some(cx.spawn(async move |this, cx| {
+            let answer = response.await;
+            let _ = this.update(cx, |root, cx| {
+                root.recovery_reload = None;
+                if answer == Ok(1) {
+                    if root.editor.read(cx).document_revision() == revision {
+                        root.load_document_from_disk(cx);
+                    } else {
+                        root.add_notice("The post changed during confirmation. Select Reload from Disk to try again.".into(), cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    fn load_document_from_disk(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.selected.clone() {
+            match OpenDoc::load(&path) {
+                Ok(doc) => {
+                    self.set_document(doc, cx);
+                    self.refresh_files();
+                }
+                Err(error) => {
+                    self.add_notice(format!("Could not reload {}: {error}", path.display()), cx)
+                }
+            }
+        }
+    }
+
+    fn leave_conflict(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.pending_leave.take() else {
+            return;
+        };
+        let revision = self.editor.read(cx).document_revision();
+        if request.revision != revision {
+            if request.revision.document == revision.document {
+                self.pending_leave = Some(LeaveRequest {
+                    revision,
+                    ..request
+                });
+            }
+            cx.notify();
+            return;
+        }
+        match request.action {
+            LeaveAction::Open(path) => self.load_document(path, cx),
+            LeaveAction::Project(site) => self.activate_project(site, cx),
+            LeaveAction::Create {
+                path,
+                site_root,
+                name,
+            } => match self.create_post(&path, &site_root, &name, cx) {
+                Ok(()) => self.refresh_files(),
+                Err(error) => self.add_notice(error, cx),
+            },
+            LeaveAction::Close => {
+                self.stop_project_tasks();
+                window.remove_window();
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_conflict(&self, cx: &mut Context<Self>, colors: Palette) -> Option<Div> {
+        let editor = self.editor.read(cx);
+        let conflict = editor.conflict()?.to_owned();
+        let copied = editor.current_revision_copied();
+        let revision = editor.document_revision();
+        let leaving = self.pending_leave.is_some();
+        let button = |id: &'static str, label| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Button)
+                .label_lg()
+                .rounded(px(radius::DEFAULT))
+                .bg(colors.surface)
+                .text_color(colors.on_surface)
+                .px(px(pt::SM))
+                .py(px(pt::XS))
+                .cursor_pointer()
+                .child(label)
+        };
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(pt::XS))
+            .child(
+                button("recovery-copy", "Save a Copy")
+                    .on_click(cx.listener(Self::save_recovery_copy)),
+            )
+            .child(
+                button("recovery-reload", "Reload from Disk")
+                    .on_click(cx.listener(Self::reload_recovery)),
+            );
+        if leaving {
+            let label = if copied {
+                "Leave with Copy"
+            } else {
+                "Discard Edits and Leave"
+            };
+            row = row
+                .child(button("recovery-leave", label).on_click(cx.listener(
+                    move |root, event, window, cx| {
+                        if let Some(request) = root.pending_leave.as_mut() {
+                            request.revision = revision;
+                        }
+                        root.leave_conflict(event, window, cx);
+                    },
+                )))
+                .child(
+                    button("recovery-cancel-leave", "Stay Here").on_click(cx.listener(
+                        |root, _, _, cx| {
+                            root.pending_leave = None;
+                            cx.notify();
+                        },
+                    )),
+                );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(pt::XS))
+                .mx(px(pt::LG))
+                .mt(px(pt::SM))
+                .p(px(pt::MD))
+                .rounded(px(radius::DEFAULT))
+                .bg(colors.container)
+                .child(
+                    div()
+                        .id("save-conflict")
+                        .role(Role::Alert)
+                        .label_lg()
+                        .text_color(colors.on_surface)
+                        .child(conflict),
+                )
+                .child(row),
+        )
     }
 }
 
@@ -621,6 +936,11 @@ impl Render for Root {
             .text_color(colors.on_surface)
             .on_action(cx.listener(|root, _: &OpenProject, _, cx| root.choose_project(cx)))
             .on_action(cx.listener(Self::show_quick_picker))
+            .on_action(cx.listener(|root, _: &CloseEditor, window, cx| {
+                if root.prepare_close(cx) {
+                    window.remove_window();
+                }
+            }))
             .children(self.sidebar_visible.then(|| self.sidebar.clone()))
             .child(
                 div()
@@ -631,6 +951,7 @@ impl Render for Root {
                     .flex_col()
                     .child(self.top_bar.clone())
                     .children(crate::ui::notice::render_notices(self, cx, colors))
+                    .children(self.render_conflict(cx, colors))
                     .children(self.selected.as_deref().and_then(|path| {
                         let project_root = self.site.as_ref().map(|site| site.root.as_path());
                         ui::top_bar::file_breadcrumb(path, project_root, colors)
@@ -659,6 +980,8 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-f", FindInPost, None),
         KeyBinding::new("cmd-alt-f", ReplaceInPost, None),
         KeyBinding::new("ctrl-h", ReplaceInPost, None),
+        KeyBinding::new("cmd-q", CloseEditor, None),
+        KeyBinding::new("ctrl-q", CloseEditor, None),
         KeyBinding::new("cmd-s", SaveDoc, Some("Editor")),
         KeyBinding::new("ctrl-s", SaveDoc, Some("Editor")),
         KeyBinding::new("cmd-b", BoldSel, Some("Editor")),
@@ -836,6 +1159,7 @@ mod tests {
                 root.notices()
                     .iter()
                     .any(|notice| notice.text.starts_with("Could not save"))
+                    || root.editor.read(cx).conflict().is_some()
             );
         });
     }

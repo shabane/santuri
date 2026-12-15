@@ -1,11 +1,8 @@
-//! Front-matter splitter + loss-less parse/serialize.
-//!
-//! Hugo accepts TOML (`+++`) and YAML (`---`) front matter. We keep the
-//! parsed document (`toml::Table` / `serde_yaml::Mapping`) and mutate keys
-//! in place, so theme-specific fields we don't know about survive every
-//! save untouched (ADR-002 "Dynamic Front Matter").
+//! Lossless front matter source and its validated YAML or TOML values.
 
-use std::io;
+use std::{io, mem::MaybeUninit, ops::Range, slice};
+
+use unsafe_libyaml as yaml;
 
 /// Front-matter encoding of one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +33,7 @@ pub fn split_raw(text: &str) -> (Option<FmFormat>, &str, &str) {
         if stripped == marker {
             let fm = &text[body_start..fm_end];
             let body = &text[fm_end + line.len()..];
-            return (Some(format), fm, body.trim_start_matches('\n'));
+            return (Some(format), fm, body);
         }
         fm_end += line.len();
     }
@@ -49,36 +46,112 @@ pub fn split_raw(text: &str) -> (Option<FmFormat>, &str, &str) {
 #[derive(Clone, Debug)]
 pub struct Frontmatter {
     pub format: FmFormat,
+    source: String,
+    delimiters: Option<(String, String)>,
     toml: Option<toml::Table>,
     yaml: Option<serde_yaml::Mapping>,
 }
 
 impl Frontmatter {
-    /// Parse inner front-matter text (without delimiters).
+    pub fn from_file(text: &str) -> io::Result<(Self, &str)> {
+        let (format, source, body) = split_raw(text);
+        let Some(format) = format else {
+            return Ok((Self::empty_toml(), body));
+        };
+        let opening_end = text.find('\n').unwrap() + 1;
+        let closing_start = opening_end + source.len();
+        let body_start = text.len() - body.len();
+        let mut fm = Self::parse(format, source)?;
+        fm.delimiters = Some((
+            text[..opening_end].into(),
+            text[closing_start..body_start].into(),
+        ));
+        Ok((fm, body))
+    }
+
+    /// Parse inner front matter text (without delimiters).
     pub fn parse(format: FmFormat, raw: &str) -> io::Result<Self> {
-        Ok(match format {
-            FmFormat::Toml => Frontmatter {
+        let marker = format.marker();
+        if raw.lines().any(|line| line == marker) {
+            return Err(invalid_frontmatter(
                 format,
-                toml: Some(raw.parse().map_err(|err| invalid_frontmatter(format, err))?),
-                yaml: None,
-            },
-            FmFormat::Yaml => Frontmatter {
-                format,
-                toml: None,
-                yaml: Some(
-                    serde_yaml::from_str(raw).map_err(|err| invalid_frontmatter(format, err))?,
+                "remove the enclosing delimiters",
+            ));
+        }
+        let delimiters = Some((format!("{marker}\n"), format!("{marker}\n")));
+        let (toml, yaml) = match format {
+            FmFormat::Toml => (
+                Some(
+                    raw.parse()
+                        .map_err(|err| invalid_frontmatter(format, err))?,
                 ),
-            },
+                None,
+            ),
+            FmFormat::Yaml => {
+                let value: serde_yaml::Value =
+                    serde_yaml::from_str(raw).map_err(|err| invalid_frontmatter(format, err))?;
+                match value {
+                    serde_yaml::Value::Mapping(mapping) => (None, Some(mapping)),
+                    serde_yaml::Value::Null
+                        if raw
+                            .lines()
+                            .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#')) =>
+                    {
+                        (None, Some(serde_yaml::Mapping::new()))
+                    }
+                    _ => return Err(invalid_frontmatter(format, "expected a mapping")),
+                }
+            }
+        };
+        Ok(Self {
+            format,
+            source: raw.into(),
+            delimiters,
+            toml,
+            yaml,
         })
     }
 
-    /// Empty front matter for new posts (TOML, Hugo default).
     pub fn empty_toml() -> Self {
-        Frontmatter {
+        Self {
             format: FmFormat::Toml,
+            source: String::new(),
+            delimiters: None,
             toml: Some(toml::Table::new()),
             yaml: None,
         }
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn has_header(&self) -> bool {
+        self.delimiters.is_some()
+    }
+
+    fn line_ending(&self) -> &'static str {
+        if self
+            .delimiters
+            .as_ref()
+            .is_some_and(|(opening, _)| opening.ends_with("\r\n"))
+        {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    }
+
+    pub fn with_source(&self, source: &str) -> io::Result<Self> {
+        let mut raw = source.to_string();
+        if !raw.is_empty() && !raw.ends_with('\n') {
+            raw.push_str(self.line_ending());
+        }
+        let mut updated = Self::parse(self.format, &raw)?;
+        if self.has_header() {
+            updated.delimiters = self.delimiters.clone();
+        }
+        Ok(updated)
     }
 
     pub fn get_str(&self, key: &str) -> Option<String> {
@@ -95,9 +168,7 @@ impl Frontmatter {
     pub fn get_bool(&self, key: &str) -> Option<bool> {
         match (&self.toml, &self.yaml) {
             (Some(t), _) => t.get(key)?.as_bool(),
-            (_, Some(m)) => m
-                .get(serde_yaml::Value::String(key.to_owned()))?
-                .as_bool(),
+            (_, Some(m)) => m.get(serde_yaml::Value::String(key.to_owned()))?.as_bool(),
             _ => None,
         }
     }
@@ -127,62 +198,98 @@ impl Frontmatter {
         }
     }
 
-    pub fn set_str(&mut self, key: &str, value: &str) {
-        match (&mut self.toml, &mut self.yaml) {
-            (Some(t), _) => {
-                t.insert(key.to_owned(), toml::Value::String(value.to_owned()));
-            }
-            (_, Some(m)) => {
-                m.insert(
-                    serde_yaml::Value::String(key.to_owned()),
-                    serde_yaml::Value::String(value.to_owned()),
-                );
-            }
-            _ => {}
-        }
+    pub fn set_str(&mut self, key: &str, value: &str) -> io::Result<()> {
+        self.patch(key, toml::Value::String(value.into()), &value)
     }
 
-    pub fn set_bool(&mut self, key: &str, value: bool) {
-        match (&mut self.toml, &mut self.yaml) {
-            (Some(t), _) => {
-                t.insert(key.to_owned(), toml::Value::Boolean(value));
-            }
-            (_, Some(m)) => {
-                m.insert(
-                    serde_yaml::Value::String(key.to_owned()),
-                    serde_yaml::Value::Bool(value),
-                );
-            }
-            _ => {}
-        }
+    pub fn set_bool(&mut self, key: &str, value: bool) -> io::Result<()> {
+        self.patch(key, toml::Value::Boolean(value), &value)
     }
 
-    pub fn set_list(&mut self, key: &str, values: &[String]) {
-        match (&mut self.toml, &mut self.yaml) {
-            (Some(t), _) => {
-                t.insert(
-                    key.to_owned(),
-                    toml::Value::Array(
-                        values
-                            .iter()
-                            .map(|s| toml::Value::String(s.clone()))
-                            .collect(),
-                    ),
-                );
+    pub fn set_list(&mut self, key: &str, values: &[String]) -> io::Result<()> {
+        let array = values.iter().cloned().map(toml::Value::String).collect();
+        self.patch(key, toml::Value::Array(array), &values)
+    }
+
+    fn patch(
+        &mut self,
+        key: &str,
+        toml_value: toml::Value,
+        value: &impl serde::Serialize,
+    ) -> io::Result<()> {
+        let unsafe_change = || {
+            io::Error::other(format!(
+                "Cannot edit {key} safely. Use Edit Front Matter to change it."
+            ))
+        };
+        let mut raw = self.source.clone();
+        match (&self.toml, &self.yaml) {
+            (Some(current), _) => {
+                if current.get(key) == Some(&toml_value) {
+                    return Ok(());
+                }
+                let rendered = toml_value.to_string();
+                let document = toml_edit::ImDocument::parse(&raw).map_err(|_| unsafe_change())?;
+                if let Some(item) = document.get(key) {
+                    let span = item
+                        .as_value()
+                        .and_then(toml_edit::Value::span)
+                        .ok_or_else(unsafe_change)?;
+                    if raw[span.clone()].contains('\n') && raw[span.clone()].contains('#') {
+                        return Err(unsafe_change());
+                    }
+                    raw.replace_range(span, &rendered);
+                } else {
+                    // A key after a table declaration would be scoped to that table.
+                    raw.insert_str(0, &format!("{key} = {rendered}{}", self.line_ending()));
+                }
+                let updated = self.with_source(&raw).map_err(|_| unsafe_change())?;
+                let mut expected = current.clone();
+                expected.insert(key.into(), toml_value);
+                let actual = updated.toml.as_ref().ok_or_else(unsafe_change)?;
+                if expected.len() != actual.len()
+                    || !expected.iter().all(|(k, v)| {
+                        actual
+                            .get(k)
+                            .is_some_and(|a| a.to_string() == v.to_string())
+                    })
+                {
+                    return Err(unsafe_change());
+                }
+                *self = updated;
             }
-            (_, Some(m)) => {
-                m.insert(
-                    serde_yaml::Value::String(key.to_owned()),
-                    serde_yaml::Value::Sequence(
-                        values
-                            .iter()
-                            .map(|s| serde_yaml::Value::String(s.clone()))
-                            .collect(),
-                    ),
-                );
+            (_, Some(current)) => {
+                let yaml_key = serde_yaml::Value::String(key.into());
+                let yaml_value = serde_yaml::to_value(value).map_err(|_| unsafe_change())?;
+                if current.get(&yaml_key) == Some(&yaml_value) {
+                    return Ok(());
+                }
+                let replacement = serde_json::to_string(value).map_err(|_| unsafe_change())?;
+                if current.contains_key(&yaml_key) {
+                    let span = yaml_value_span(&raw, key).ok_or_else(unsafe_change)?;
+                    if raw[span.clone()].contains('\n') && raw[span.clone()].contains('#') {
+                        return Err(unsafe_change());
+                    }
+                    let replacement = if raw[..span.start].ends_with(':') {
+                        format!(" {replacement}")
+                    } else {
+                        replacement
+                    };
+                    raw.replace_range(span, &replacement);
+                } else {
+                    raw.push_str(&format!("{key}: {replacement}{}", self.line_ending()));
+                }
+                let updated = self.with_source(&raw).map_err(|_| unsafe_change())?;
+                let mut expected = current.clone();
+                expected.insert(yaml_key, yaml_value);
+                if updated.yaml.as_ref() != Some(&expected) {
+                    return Err(unsafe_change());
+                }
+                *self = updated;
             }
-            _ => {}
+            _ => return Err(unsafe_change()),
         }
+        Ok(())
     }
 
     /// Theme-specific keys beyond the drawer's known set, for the
@@ -222,23 +329,107 @@ impl Frontmatter {
         out
     }
 
-    /// Serialize with delimiters, e.g. `+++\ntitle = "x"\n+++\n`.
-    pub fn serialize(&self) -> io::Result<String> {
-        match (&self.toml, &self.yaml) {
-            (Some(t), _) => {
-                let inner =
-                    toml::to_string(t).map_err(|err| invalid_frontmatter(FmFormat::Toml, err))?;
-                Ok(format!("+++\n{inner}+++\n"))
-            }
-            (_, Some(m)) => {
-                let inner = serde_yaml::to_string(m)
-                    .map_err(|err| invalid_frontmatter(FmFormat::Yaml, err))?;
-                // serde_yaml may emit a leading `---`; we add our own.
-                let inner = inner.strip_prefix("---\n").unwrap_or(&inner);
-                Ok(format!("---\n{inner}---\n"))
-            }
-            _ => Err(invalid_frontmatter(self.format, "missing table or mapping")),
+    pub fn serialize(&self) -> String {
+        match &self.delimiters {
+            Some((opening, closing)) => format!("{opening}{}{closing}", self.source),
+            None => String::new(),
         }
+    }
+}
+
+impl FmFormat {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Toml => "+++",
+            Self::Yaml => "---",
+        }
+    }
+}
+
+fn yaml_value_span(source: &str, field: &str) -> Option<Range<usize>> {
+    // libyaml supplies byte ranges for the same YAML grammar serde_yaml uses.
+    // The parser borrows `source` only until deletion. The loaded document owns
+    // its nodes and their storage until `yaml_document_delete`.
+    unsafe {
+        let mut parser = MaybeUninit::<yaml::yaml_parser_t>::uninit();
+        let parser = parser.as_mut_ptr();
+        if yaml::yaml_parser_initialize(parser).fail {
+            return None;
+        }
+        yaml::yaml_parser_set_input_string(parser, source.as_ptr(), source.len() as u64);
+        let mut document = MaybeUninit::<yaml::yaml_document_t>::uninit();
+        let document = document.as_mut_ptr();
+        let loaded = yaml::yaml_parser_load(parser, document);
+        yaml::yaml_parser_delete(parser);
+        if loaded.fail {
+            return None;
+        }
+        let span = (|| {
+            let root = yaml::yaml_document_get_root_node(document).as_ref()?;
+            if root.type_ != yaml::YAML_MAPPING_NODE {
+                return None;
+            }
+            let pairs = root.data.mapping.pairs;
+            let pairs =
+                slice::from_raw_parts(pairs.start, pairs.top.offset_from(pairs.start) as usize);
+            for pair in pairs {
+                let key = yaml::yaml_document_get_node(document, pair.key).as_ref()?;
+                if key.type_ != yaml::YAML_SCALAR_NODE {
+                    continue;
+                }
+                let scalar = key.data.scalar;
+                if slice::from_raw_parts(scalar.value, scalar.length as usize) != field.as_bytes() {
+                    continue;
+                }
+                let value = yaml::yaml_document_get_node(document, pair.value).as_ref()?;
+                let start = value.start_mark.index as usize;
+                let mut end = value.end_mark.index as usize;
+                // Block collection end marks include the whitespace before the
+                // following property. The last scalar's end delimits simple lists.
+                match value.type_ {
+                    yaml::YAML_SCALAR_NODE => {
+                        if matches!(
+                            value.data.scalar.style,
+                            yaml::YAML_LITERAL_SCALAR_STYLE | yaml::YAML_FOLDED_SCALAR_STYLE
+                        ) {
+                            return None;
+                        }
+                    }
+                    yaml::YAML_SEQUENCE_NODE => {
+                        let sequence = value.data.sequence;
+                        if sequence.style == yaml::YAML_BLOCK_SEQUENCE_STYLE {
+                            let items = sequence.items;
+                            if items.top == items.start {
+                                return None;
+                            }
+                            let last = yaml::yaml_document_get_node(document, *items.top.sub(1))
+                                .as_ref()?;
+                            if last.type_ != yaml::YAML_SCALAR_NODE
+                                || matches!(
+                                    last.data.scalar.style,
+                                    yaml::YAML_LITERAL_SCALAR_STYLE
+                                        | yaml::YAML_FOLDED_SCALAR_STYLE
+                                )
+                            {
+                                return None;
+                            }
+                            end = last.end_mark.index as usize;
+                        }
+                    }
+                    _ => return None,
+                }
+                // An alias points to a different source range. Decline to patch
+                // that other token, and also validate the entire parsed result.
+                let separator = source.get(key.end_mark.index as usize..start)?;
+                if !separator.trim_start().starts_with(':') || source.get(start..end).is_none() {
+                    return None;
+                }
+                return Some(start..end);
+            }
+            None
+        })();
+        yaml::yaml_document_delete(document);
+        span
     }
 }
 
@@ -292,9 +483,9 @@ mod tests {
     #[test]
     fn unknown_toml_fields_survive_edits() {
         let mut fm = Frontmatter::parse(FmFormat::Toml, "title = \"A\"\ntheme_opt = 42\n").unwrap();
-        fm.set_str("title", "B");
-        fm.set_bool("draft", true);
-        let out = fm.serialize().unwrap();
+        fm.set_str("title", "B").unwrap();
+        fm.set_bool("draft", true).unwrap();
+        let out = fm.serialize();
         assert!(out.contains("title = \"B\""), "{out}");
         assert!(out.contains("theme_opt = 42"), "{out}");
         assert!(out.contains("draft = true"), "{out}");
@@ -304,11 +495,11 @@ mod tests {
     fn unknown_yaml_fields_survive_edits() {
         let mut fm =
             Frontmatter::parse(FmFormat::Yaml, "title: A\npapermod:\n  showToc: true\n").unwrap();
-        fm.set_list("tags", &["x".to_string()]);
-        let out = fm.serialize().unwrap();
+        fm.set_list("tags", &["x".to_string()]).unwrap();
+        let out = fm.serialize();
         assert!(out.contains("papermod"), "{out}");
         assert!(out.contains("showToc: true"), "{out}");
-        assert!(out.contains("- x"), "{out}");
+        assert!(out.contains("tags: [\"x\"]"), "{out}");
     }
 
     #[test]
@@ -328,12 +519,58 @@ mod tests {
         // `preserve_order` (Cargo.toml): saves must not reshuffle keys.
         let raw = "title = \"A\"\ndate = \"2026-01-01\"\ndraft = false\ntags = []\n";
         let mut fm = Frontmatter::parse(FmFormat::Toml, raw).unwrap();
-        fm.set_bool("draft", true);
-        let out = fm.serialize().unwrap();
+        fm.set_bool("draft", true).unwrap();
+        let out = fm.serialize();
         let pos = |key: &str| out.find(key).unwrap();
         assert!(pos("title") < pos("date"), "{out}");
         assert!(pos("date") < pos("draft"), "{out}");
         assert!(pos("draft") < pos("tags"), "{out}");
+    }
+
+    #[test]
+    fn updates_yaml_values_around_comments_and_unicode() {
+        let raw = "# فارسی\r\nslug : 'original' # keep this\r\ntags: [old] # and this\r\nparams: {custom: 'value'}\r\n";
+        let text = format!("---\r\n{raw}---\r\n\r\nBody");
+        let (mut fm, body) = Frontmatter::from_file(&text).unwrap();
+        assert_eq!(body, "\r\nBody");
+        fm.set_str("slug", "new").unwrap();
+        fm.set_list("tags", &["new".into(), "another".into()])
+            .unwrap();
+        assert_eq!(
+            fm.serialize(),
+            "---\r\n# فارسی\r\nslug : \"new\" # keep this\r\ntags: [\"new\",\"another\"] # and this\r\nparams: {custom: 'value'}\r\n---\r\n"
+        );
+    }
+
+    #[test]
+    fn replaces_a_block_list_without_removing_a_trailing_comment() {
+        let raw = "tags:\n  - first\n  - last # keep\ndraft: true\n";
+        let mut fm = Frontmatter::parse(FmFormat::Yaml, raw).unwrap();
+        fm.set_list("tags", &["new".into()]).unwrap();
+        assert_eq!(fm.source(), "tags:\n  [\"new\"] # keep\ndraft: true\n");
+    }
+
+    #[test]
+    fn rejects_a_title_patch_when_another_yaml_field_uses_its_anchor() {
+        let raw = "title: &name 'Old name' # comment\nparams: {heading: *name}\n";
+        let mut fm = Frontmatter::parse(FmFormat::Yaml, raw).unwrap();
+        assert!(fm.set_str("title", "New name").is_err());
+        assert_eq!(fm.source(), raw);
+        assert_eq!(fm.get_str("title").as_deref(), Some("Old name"));
+    }
+
+    #[test]
+    fn preserves_toml_comments_and_keeps_new_fields_outside_nested_tables() {
+        let raw = "# heading\r\ntitle   = 'Old' # trailing\r\n[params]\r\ncustom = 'keep'\r\n";
+        let text = format!("+++\r\n{raw}+++\r\nBody");
+        let (mut fm, _) = Frontmatter::from_file(&text).unwrap();
+        fm.set_str("title", "New").unwrap();
+        fm.set_bool("draft", false).unwrap();
+        assert_eq!(fm.get_bool("draft"), Some(false));
+        assert_eq!(
+            fm.serialize(),
+            "+++\r\ndraft = false\r\n# heading\r\ntitle   = \"New\" # trailing\r\n[params]\r\ncustom = 'keep'\r\n+++\r\n"
+        );
     }
 
     #[test]
@@ -346,4 +583,3 @@ mod tests {
         assert!(body.contains("Body"));
     }
 }
-

@@ -9,21 +9,25 @@
 //! the sliders icon; rendered by `Root` when `drawer_open`.
 
 use gpui::{
-    ClickEvent, Context, Div, Entity, IntoElement, PathPromptOptions, Role, Window, div,
+    ClickEvent, Context, Div, Entity, Focusable, IntoElement, PathPromptOptions, Role, Window, div,
     prelude::*, px,
 };
 
 use crate::Root;
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
-use crate::ui::editor::Editor;
+use crate::ui::editor::{Editor, HeaderRevision};
 use crate::ui::icons;
 use crate::ui::text_field::TextField;
 
 pub struct SettingsDrawer {
     root: Option<Entity<Root>>,
     editor: Option<Entity<Editor>>,
-    loaded: Option<std::path::PathBuf>,
+    loaded: Option<HeaderRevision>,
+    raw_field: Option<Entity<TextField>>,
+    raw_revision: Option<HeaderRevision>,
+    raw_error: Option<String>,
+    form_error: Option<String>,
     cover: Option<Entity<TextField>>,
     slug: Option<Entity<TextField>>,
     desc: Option<Entity<TextField>>,
@@ -36,6 +40,10 @@ impl SettingsDrawer {
             root: None,
             editor: None,
             loaded: None,
+            raw_field: None,
+            raw_revision: None,
+            raw_error: None,
+            form_error: None,
             cover: None,
             slug: None,
             desc: None,
@@ -52,6 +60,13 @@ impl SettingsDrawer {
         let this = cx.entity();
         self.root = Some(root);
         self.editor = Some(editor.clone());
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        self.raw_field = Some(cx.new(|cx| {
+            let mut field = TextField::new("drawer-front-matter", true, cx);
+            field.set_visible_rows(8);
+            field.allow_newlines();
+            field
+        }));
         let mut make = |id: &'static str, placeholder: &str, key: &'static str| {
             let field = cx.new(|cx| {
                 let mut f = TextField::new(id, key == "slug", cx);
@@ -68,8 +83,8 @@ impl SettingsDrawer {
             let editor = editor.clone();
             field.update(cx, |f, _| {
                 f.set_on_edit(Box::new(move |text, _window, cx| {
-                    editor.update(cx, |ed, cx| ed.set_fm_field(key, text, cx));
-                    drawer.update(cx, |_, cx| cx.notify());
+                    let result = editor.update(cx, |ed, cx| ed.set_fm_field(key, text, cx));
+                    drawer.update(cx, |drawer, cx| drawer.form_result(result, cx));
                 }));
             });
             field
@@ -92,26 +107,23 @@ impl SettingsDrawer {
         self.editor.clone()
     }
 
-    /// Resync text fields after a file switch (no-op while typing: `loaded`
-    /// only changes in `Root::open_file` / `new_post`).
     fn resync(&mut self, cx: &mut Context<Self>) {
         let doc = self.editor_clone().and_then(|ed| {
             ed.read_with(cx, |ed, _| {
-                ed.doc_path().map(|p| {
-                    (
-                        p,
-                        ed.fm_str("cover"),
-                        ed.fm_str("slug"),
-                        ed.fm_str("description"),
-                        ed.fm_tags().join(", "),
-                    )
-                })
+                ed.doc_path()?;
+                Some((
+                    ed.header_revision(),
+                    ed.fm_str("cover"),
+                    ed.fm_str("slug"),
+                    ed.fm_str("description"),
+                    ed.fm_tags().join(", "),
+                ))
             })
         });
-        if let Some((path, cover, slug, desc, tags)) = doc
-            && Some(&path) != self.loaded.as_ref()
+        if let Some((revision, cover, slug, desc, tags)) = doc
+            && Some(revision) != self.loaded
         {
-            self.loaded = Some(path);
+            self.loaded = Some(revision);
             for (field, text) in [
                 (&self.cover, cover),
                 (&self.slug, slug),
@@ -125,6 +137,117 @@ impl SettingsDrawer {
         }
     }
 
+    fn form_result(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.form_error = result.err();
+        if self.form_error.is_some() {
+            self.loaded = None;
+        }
+        cx.notify();
+    }
+
+    fn open_raw(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(editor), Some(field)) = (self.editor_clone(), self.raw_field.clone()) {
+            let (revision, source) = editor.read_with(cx, |editor, _| {
+                (editor.header_revision(), editor.fm_source().to_owned())
+            });
+            field.update(cx, |field, cx| {
+                field.set_text(&source);
+                field.focus_handle(cx).focus(window, cx);
+            });
+            self.raw_revision = Some(revision);
+            self.raw_error = None;
+            cx.notify();
+        }
+    }
+
+    fn apply_raw(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(editor), Some(field), Some(revision)) = (
+            self.editor_clone(),
+            self.raw_field.as_ref(),
+            self.raw_revision,
+        ) {
+            let source = field.read(cx).text().to_owned();
+            match editor.update(cx, |editor, cx| {
+                editor.apply_fm_source(revision, &source, cx)
+            }) {
+                Ok(()) => {
+                    self.raw_revision = None;
+                    self.raw_error = None;
+                    self.form_error = None;
+                }
+                Err(error) => self.raw_error = Some(error),
+            }
+            cx.notify();
+        }
+    }
+
+    fn cancel_raw(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.raw_revision = None;
+        self.raw_error = None;
+        cx.notify();
+    }
+
+    fn raw_editor(&self, cx: &mut Context<Self>, colors: Palette) -> Div {
+        let button = |id: &'static str, label| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Button)
+                .label_lg()
+                .rounded(px(radius::DEFAULT))
+                .bg(colors.surface)
+                .text_color(colors.on_surface)
+                .px(px(pt::SM))
+                .py(px(pt::XS))
+                .cursor_pointer()
+                .child(label)
+        };
+        let section =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(pt::XS))
+                .children(self.form_error.as_ref().map(|message| {
+                    div()
+                        .id("front-matter-form-error")
+                        .role(Role::Alert)
+                        .label_sm()
+                        .text_color(colors.on_surface)
+                        .child(message.clone())
+                }));
+        if self.raw_revision.is_some() {
+            section
+                .child(Self::label("Front Matter Source", colors))
+                .children(self.raw_field.clone())
+                .children(self.raw_error.as_ref().map(|message| {
+                    div()
+                        .id("front-matter-source-error")
+                        .role(Role::Alert)
+                        .label_sm()
+                        .text_color(colors.on_surface)
+                        .child(message.clone())
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(pt::XS))
+                        .child(
+                            button("front-matter-apply", "Apply")
+                                .on_click(cx.listener(Self::apply_raw)),
+                        )
+                        .child(
+                            button("front-matter-cancel", "Cancel")
+                                .on_click(cx.listener(Self::cancel_raw)),
+                        ),
+                )
+        } else {
+            section.child(
+                button("front-matter-edit", "Edit Front Matter")
+                    .on_click(cx.listener(Self::open_raw)),
+            )
+        }
+    }
+
     fn close(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(root) = self.root.clone() {
             root.update(cx, |root, cx| root.toggle_drawer(cx));
@@ -133,7 +256,8 @@ impl SettingsDrawer {
 
     fn toggle_draft(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = self.editor_clone() {
-            editor.update(cx, |ed, cx| ed.toggle_draft(cx));
+            let result = editor.update(cx, |ed, cx| ed.toggle_draft(cx));
+            self.form_result(result, cx);
         }
     }
 
@@ -145,7 +269,6 @@ impl SettingsDrawer {
             prompt: None,
         });
         let editor = self.editor_clone();
-        let cover_field = self.cover.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = rx.await
                 && let Some(picked) = paths.pop()
@@ -154,12 +277,10 @@ impl SettingsDrawer {
                     .clone()
                     .and_then(|ed| ed.update(cx, |ed, cx| ed.copy_image_asset(picked, cx)))
                     .map(|(_, rel)| rel);
-                if let (Some(rel), Some(field)) = (rel, cover_field) {
-                    field.update(cx, |f, _| f.set_text(&rel));
-                    if let Some(ed) = editor {
-                        let _ = ed.update(cx, |ed, cx| ed.set_fm_field("cover", &rel, cx));
-                    }
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                if let (Some(rel), Some(editor)) = (rel, editor) {
+                    let result =
+                        editor.update(cx, |editor, cx| editor.set_fm_field("cover", &rel, cx));
+                    let _ = this.update(cx, |drawer, cx| drawer.form_result(result, cx));
                 }
             }
             Ok::<(), std::convert::Infallible>(())
@@ -361,6 +482,7 @@ impl Render for SettingsDrawer {
                 .child({
                     let switch = div()
                         .id("draft-toggle")
+                        .debug_selector(|| "draft-toggle".into())
                         .role(Role::Switch)
                         .aria_label("Draft")
                         .flex()
@@ -408,7 +530,9 @@ impl Render for SettingsDrawer {
             rows = rows.child(extra_col);
         }
 
-        if !has_doc {
+        if has_doc {
+            rows = rows.child(self.raw_editor(cx, colors));
+        } else {
             rows = rows.child(
                 div()
                     .label_sm()

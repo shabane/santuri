@@ -1,23 +1,17 @@
-//! An open markdown document: parsed front matter + title + body.
-//!
-//! Title edits flow back into front matter (`title = …`) on save; body is
-//! the markdown after the front-matter block. Unknown front-matter fields
-//! are preserved by [`Frontmatter`].
+//! Open Markdown documents and atomic saves with external-change detection.
 
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::frontmatter::{FmFormat, Frontmatter, split_raw};
+use super::frontmatter::{FmFormat, Frontmatter};
 
 /// A `.md` file loaded for editing.
 #[derive(Clone, Debug)]
 pub struct OpenDoc {
     pub path: PathBuf,
     pub fm: Frontmatter,
-    #[allow(dead_code)]
-    pub has_fm: bool,
     pub title: String,
     pub body: String,
     pub(crate) disk: DiskSnapshot,
@@ -33,27 +27,31 @@ pub(crate) enum DiskSnapshot {
     },
 }
 
+#[derive(Debug)]
+pub(crate) struct DiskConflict(&'static str);
+
+impl std::fmt::Display for DiskConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DiskConflict {}
+
+fn conflict(message: &'static str) -> io::Error {
+    io::Error::other(DiskConflict(message))
+}
+
 impl OpenDoc {
-    /// Load and split a file. Missing front matter yields TOML-format
-    /// front matter that is only written on save.
     pub fn load(path: &Path) -> io::Result<Self> {
         let destination = resolve_destination(path)?;
         regular_file(&destination)?;
         let text = fs::read_to_string(&destination)?;
-        let (format, raw, body) = split_raw(&text);
-        let fm = match format {
-            Some(format) => Frontmatter::parse(format, raw)?,
-            None => Frontmatter::empty_toml(),
-        };
-        let title = fm.get_str("title").unwrap_or_else(|| {
-            path.file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Untitled".to_string())
-        });
+        let (fm, body) = Frontmatter::from_file(&text)?;
+        let title = Self::display_title(path, &fm);
         Ok(OpenDoc {
             path: path.to_path_buf(),
             fm,
-            has_fm: format.is_some(),
             title,
             body: body.to_string(),
             disk: DiskSnapshot::Present {
@@ -63,40 +61,63 @@ impl OpenDoc {
         })
     }
 
+    pub(crate) fn display_title(path: &Path, fm: &Frontmatter) -> String {
+        fm.get_str("title").unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".to_string())
+        })
+    }
+
     /// Draft for a newly created Markdown file. Prefers `archetypes/default.md`
     /// front matter when the site provides one (ADR-002).
-    pub fn blank(path: &Path, site_root: &Path, title: &str) -> Self {
+    pub fn blank(path: &Path, site_root: &Path, title: &str) -> io::Result<Self> {
         let mut fm = archetype_fm(site_root).unwrap_or_else(Frontmatter::empty_toml);
-        fm.set_str("title", title);
-        fm.set_bool("draft", true);
-        OpenDoc {
+        fm.set_str("title", title)?;
+        fm.set_bool("draft", true)?;
+        Ok(OpenDoc {
             path: path.to_path_buf(),
             fm,
-            has_fm: true,
             title: title.to_string(),
             body: String::new(),
             disk: DiskSnapshot::Missing,
-        }
+        })
     }
 
-    /// Full file text: front matter block + body.
     pub fn serialize(&self) -> io::Result<String> {
         let mut fm = self.fm.clone();
-        fm.set_str("title", &self.title);
-        let mut text = fm.serialize()?;
+        // A filename fallback shown in the title field is not a metadata edit.
+        if self.title != Self::display_title(&self.path, &fm) {
+            fm.set_str("title", &self.title)?;
+        }
+        let mut text = fm.serialize();
+        if !self.body.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+            if text.contains("\r\n") {
+                text.push('\r');
+            }
+            text.push('\n');
+        }
         text.push_str(&self.body);
         Ok(text)
     }
 
+    pub fn save_copy(&self, path: &Path) -> io::Result<()> {
+        Self::write(path, &DiskSnapshot::Missing, self.serialize()?).map(|_| ())
+    }
+
     pub fn save(&mut self) -> io::Result<()> {
-        let text = self.serialize()?;
         if self.disk == DiskSnapshot::Missing {
             fs::create_dir_all(parent_directory(&self.path))?;
         }
-        let destination = resolve_destination(&self.path)?;
+        self.disk = Self::write(&self.path, &self.disk, self.serialize()?)?;
+        Ok(())
+    }
+
+    fn write(path: &Path, disk: &DiskSnapshot, text: String) -> io::Result<DiskSnapshot> {
+        let destination = resolve_destination(path).map_err(|error| existing_error(disk, error))?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(".santuri-");
-        let permissions = match &self.disk {
+        let permissions = match disk {
             DiskSnapshot::Missing => {
                 #[cfg(unix)]
                 {
@@ -110,9 +131,13 @@ impl OpenDoc {
                 ..
             } => {
                 if original != &destination {
-                    return Err(io::Error::other("The file's directory changed on disk"));
+                    return Err(conflict("The file's directory changed on disk"));
                 }
-                Some(regular_file(&destination)?.permissions())
+                Some(
+                    regular_file(&destination)
+                        .map_err(|error| existing_error(disk, error))?
+                        .permissions(),
+                )
             }
         };
 
@@ -123,10 +148,10 @@ impl OpenDoc {
         }
         pending.as_file().sync_all()?;
 
-        if resolve_destination(&self.path)? != destination {
-            return Err(io::Error::other("The file's directory changed on disk"));
+        if resolve_destination(path).map_err(|error| existing_error(disk, error))? != destination {
+            return Err(conflict("The file's directory changed on disk"));
         }
-        match &self.disk {
+        match disk {
             DiskSnapshot::Missing => {
                 pending
                     .persist_noclobber(&destination)
@@ -135,27 +160,37 @@ impl OpenDoc {
             DiskSnapshot::Present { text: expected, .. } => {
                 // Check as close to replacement as possible. An unrelated writer can
                 // still race between this check and the filesystem's atomic rename.
-                regular_file(&destination)?;
-                let current = fs::read(&destination)?;
-                let current_permissions = regular_file(&destination)?.permissions();
+                let check_error = |error| existing_error(disk, error);
+                regular_file(&destination).map_err(check_error)?;
+                let current = fs::read(&destination).map_err(check_error)?;
+                let current_permissions = regular_file(&destination)
+                    .map_err(check_error)?
+                    .permissions();
                 if current != expected.as_bytes() || Some(current_permissions) != permissions {
-                    return Err(io::Error::other(
+                    return Err(conflict(
                         "The file changed on disk since it was opened or last saved",
                     ));
                 }
                 pending.persist(&destination).map_err(|err| err.error)?;
             }
         }
-        self.disk = DiskSnapshot::Present {
+        Ok(DiskSnapshot::Present {
             destination,
             text: text.into(),
-        };
-        Ok(())
+        })
     }
 
     #[allow(dead_code)]
     pub fn format(&self) -> FmFormat {
         self.fm.format
+    }
+}
+
+fn existing_error(disk: &DiskSnapshot, error: io::Error) -> io::Error {
+    if matches!(disk, DiskSnapshot::Present { .. }) && error.kind() == io::ErrorKind::NotFound {
+        conflict("The file was removed or moved on disk")
+    } else {
+        error
     }
 }
 
@@ -190,8 +225,8 @@ fn regular_file(path: &Path) -> io::Result<Metadata> {
 /// Read `archetypes/default.md` front matter as the new-post template.
 fn archetype_fm(site_root: &Path) -> Option<Frontmatter> {
     let text = std::fs::read_to_string(site_root.join("archetypes/default.md")).ok()?;
-    let (format, raw, _) = split_raw(&text);
-    Frontmatter::parse(format?, raw).ok()
+    let (fm, _) = Frontmatter::from_file(&text).ok()?;
+    fm.has_header().then_some(fm)
 }
 
 #[cfg(test)]
@@ -248,7 +283,7 @@ mod tests {
     fn new_post_does_not_replace_a_file_created_after_choosing_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("post.md");
-        let mut doc = OpenDoc::blank(&path, dir.path(), "Untitled");
+        let mut doc = OpenDoc::blank(&path, dir.path(), "Untitled").unwrap();
         std::fs::write(&path, "Already here").unwrap();
         assert!(doc.save().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Already here");
@@ -297,11 +332,58 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "Original");
     }
 
-    /// Simulates exactly what Publish does (minus UI dispatch):
-    /// load → `draft = false` → save → reload and verify.
     #[test]
-    fn publish_round_trip() {
-        let dir = std::env::temp_dir().join("santuri-publish-test");
+    fn body_saves_preserve_exact_headers_and_headerless_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("post.md");
+        for header in [
+            "---\r\n# heading\r\ncustom: 'a' # comment\r\n---\r\n",
+            "+++\ncustom = 'b' # comment\n+++\n",
+            "",
+        ] {
+            fs::write(&path, format!("{header}Before")).unwrap();
+            let mut doc = OpenDoc::load(&path).unwrap();
+            assert_eq!(doc.title, "post");
+            doc.body = "After".into();
+            doc.save().unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{header}After"));
+        }
+        let mut doc = OpenDoc::load(&path).unwrap();
+        doc.title = "A title".into();
+        doc.save().unwrap();
+        assert_eq!(
+            OpenDoc::load(&path).unwrap().fm.get_str("title").as_deref(),
+            Some("A title")
+        );
+    }
+
+    #[test]
+    fn recovery_copy_refuses_an_existing_destination_and_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("post.md");
+        let copy = dir.path().join("copy.md");
+        fs::write(&original, "---\ntitle: 'Original' # keep\n---\nBody").unwrap();
+        fs::write(&copy, "Already here").unwrap();
+        let mut doc = OpenDoc::load(&original).unwrap();
+        doc.body = "Edited".into();
+        fs::write(&original, "External edit").unwrap();
+        assert_eq!(
+            doc.save_copy(&copy).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "Already here");
+        fs::remove_file(&copy).unwrap();
+        doc.save_copy(&copy).unwrap();
+        assert_eq!(
+            fs::read_to_string(&copy).unwrap(),
+            "---\ntitle: 'Original' # keep\n---\nEdited"
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), "External edit");
+    }
+
+    #[test]
+    fn draft_status_round_trip() {
+        let dir = std::env::temp_dir().join("santuri-draft-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("post.md");
@@ -313,14 +395,17 @@ mod tests {
 
         let mut doc = OpenDoc::load(&path).unwrap();
         assert_eq!(doc.fm.get_bool("draft"), Some(true));
-        doc.fm.set_bool("draft", false);
+        doc.fm.set_bool("draft", false).unwrap();
         doc.save().unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("draft = false"), "{text}");
         assert!(!text.contains("draft = true"), "{text}");
         // Order preserved (BTreeMap would reshuffle without preserve_order).
-        assert!(text.find("title").unwrap() < text.find("date").unwrap(), "{text}");
+        assert!(
+            text.find("title").unwrap() < text.find("date").unwrap(),
+            "{text}"
+        );
 
         let reloaded = OpenDoc::load(&path).unwrap();
         assert_eq!(reloaded.fm.get_bool("draft"), Some(false));

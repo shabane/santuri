@@ -134,12 +134,6 @@ impl TopBar {
         }
     }
 
-    fn publish(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(root) = self.root.clone() {
-            root.update(cx, |root, cx| root.publish(cx));
-        }
-    }
-
     fn drafts_switcher(&self, cx: &mut Context<Self>, colors: Palette) -> Div {
         let trigger = div()
             .id("drafts-trigger")
@@ -441,23 +435,6 @@ impl Render for TopBar {
                             .hover(|style| style.bg(colors.container))
                             .on_click(cx.listener(Self::toggle_drawer))
                             .child(icons::sliders(settings_color).w(px(20.)).h(px(20.))),
-                    )
-                    .child(
-                        div()
-                            .id("publish-btn")
-                            .role(Role::Button)
-                            .aria_label("Publish post")
-                            .ml(px(pt::XS))
-                            .rounded(px(radius::FULL))
-                            .bg(colors.primary)
-                            .px(px(pt::LG))
-                            .py(px(pt::SM))
-                            .label_lg()
-                            .text_color(colors.on_primary)
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.9))
-                            .on_click(cx.listener(Self::publish))
-                            .child("Publish"),
                     ),
             )
     }
