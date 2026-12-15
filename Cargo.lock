@@ -4736,17 +4736,21 @@ name = "santuri"
 version = "0.2.1"
 dependencies = [
  "cosmic-text",
+ "futures-channel",
  "gpui",
  "gpui_platform",
  "image",
  "notify",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tempfile",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",
+ "unsafe-libyaml",
  "usvg",
  "walkdir",
 ]
