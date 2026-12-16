@@ -26,6 +26,7 @@ toml_edit = "0.22"
 unsafe-libyaml = "0.2"
 futures-channel = "0.3"
 tempfile = "3"
+trash = "5.4.2"
 walkdir = "2"
 notify = "8"
 # UAX#9 visual ordering for RTL text (same versions gpui itself uses).

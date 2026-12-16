@@ -25,8 +25,8 @@ use gpui::{
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use hugo::{
-    ContentRoot, FileEntry, HugoServer, NewEntryKind, OpenDoc, PreviewCheckpoint, ResolvedProject,
-    open_browser, resolve_project, scan_content_root,
+    ContentEntryKind, ContentRoot, FileEntry, HugoServer, NewEntryKind, OpenDoc, PreviewCheckpoint,
+    ResolvedProject, open_browser, resolve_project, scan_content_root,
 };
 use theme::{color::Palette, pt, radius, r#type::TextTokens};
 use ui::{
@@ -89,6 +89,8 @@ pub struct Root {
     project_picker: Option<Task<()>>,
     project_load: Option<Task<()>>,
     create_task: Option<Task<()>>,
+    trash_prompt: Option<Task<()>>,
+    trash_task: Option<TrashTask>,
     content_watch: Option<(RecommendedWatcher, Task<()>)>,
 }
 
@@ -130,6 +132,11 @@ struct CreateRequest {
     folder: PathBuf,
     name: String,
     kind: NewEntryKind,
+}
+
+struct TrashTask {
+    path: PathBuf,
+    _task: Task<()>,
 }
 
 enum LeaveAction {
@@ -222,6 +229,8 @@ impl Root {
             project_picker: None,
             project_load: None,
             create_task: None,
+            trash_prompt: None,
+            trash_task: None,
             content_watch: None,
         }
     }
@@ -260,6 +269,10 @@ impl Root {
     }
 
     fn prepare_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.trash_task.is_some() {
+            self.add_notice("Wait for the move to Trash to finish.".into(), cx);
+            return false;
+        }
         if !self.can_leave(LeaveAction::Close, cx) {
             return false;
         }
@@ -271,6 +284,7 @@ impl Root {
         self.project_picker = None;
         self.project_load = None;
         self.create_task = None;
+        self.trash_prompt = None;
         self.content_watch = None;
         self.cancel_page_preview();
         self.preview = None;
@@ -554,6 +568,10 @@ impl Root {
     }
 
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.trashing_selected() {
+            self.add_notice("Wait for the move to Trash to finish.".into(), cx);
+            return;
+        }
         self.cancel_page_preview();
         if self.site.is_none() {
             self.add_notice("Open a Hugo project to start Live Preview.".into(), cx);
@@ -910,6 +928,9 @@ impl Root {
     }
 
     fn load_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.path_being_trashed(&path) {
+            return;
+        }
         match OpenDoc::load(&path) {
             Ok(doc) => self.set_document(doc, cx),
             Err(err) => {
@@ -939,7 +960,7 @@ impl Root {
         let Some(sel) = self.selected.clone() else {
             return;
         };
-        if self.editor.read(cx).is_dirty() {
+        if self.trashing_selected() || self.editor.read(cx).is_dirty() {
             return;
         }
         match OpenDoc::load(&sel) {
@@ -976,7 +997,10 @@ impl Root {
         if self.create_task.is_some() {
             return Err("Wait for the current creation to finish.".into());
         }
-        self.new_entry_path(root, folder, name, kind)?;
+        let path = self.new_entry_path(root, folder, name, kind)?;
+        if self.path_being_trashed(&path) {
+            return Err("That folder is being moved to Trash.".into());
+        }
         let request = CreateRequest {
             root: root.into(),
             folder: folder.into(),
@@ -1039,6 +1063,131 @@ impl Root {
                 cx.notify();
             });
         }));
+    }
+
+    fn path_being_trashed(&self, path: &Path) -> bool {
+        self.trash_task
+            .as_ref()
+            .is_some_and(|operation| path.starts_with(&operation.path))
+    }
+
+    fn trashing_selected(&self) -> bool {
+        self.selected
+            .as_deref()
+            .is_some_and(|path| self.path_being_trashed(path))
+    }
+
+    fn confirm_trash(
+        &mut self,
+        content_root: PathBuf,
+        relative: PathBuf,
+        kind: ContentEntryKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trash_prompt.is_some() {
+            return;
+        }
+        if self.trash_task.is_some() || self.create_task.is_some() {
+            self.add_notice("Wait for the current file operation to finish.".into(), cx);
+            return;
+        }
+        let Some(site) = &self.site else {
+            return;
+        };
+        let project = site.root.clone();
+        let target = content_root.join(&relative);
+        let path = target.strip_prefix(&project).unwrap_or(&target).display();
+        let (title, message) = match kind {
+            ContentEntryKind::File => ("Move file to Trash?", path.to_string()),
+            ContentEntryKind::Folder => (
+                "Move folder to Trash?",
+                format!("{path}\nThe folder and all its contents will be moved."),
+            ),
+        };
+        let response = window.prompt(
+            PromptLevel::Warning,
+            title,
+            Some(&message),
+            &["Cancel", "Move to Trash"],
+            cx,
+        );
+        self.trash_prompt = Some(cx.spawn(async move |this, cx| {
+            let answer = response.await;
+            let _ = this.update(cx, |root, cx| {
+                root.trash_prompt = None;
+                if answer == Ok(1) && root.site.as_ref().is_some_and(|site| site.root == project) {
+                    root.trash_entry(content_root, relative, kind, cx);
+                }
+            });
+        }));
+    }
+
+    fn trash_entry(
+        &mut self,
+        content_root: PathBuf,
+        relative: PathBuf,
+        kind: ContentEntryKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trash_task.is_some() || self.create_task.is_some() {
+            self.add_notice("Wait for the current file operation to finish.".into(), cx);
+            return;
+        }
+        let Some(site) = self.site.clone() else {
+            return;
+        };
+        let path = content_root.join(&relative);
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.starts_with(&path))
+        {
+            if let Err(error) = self.save_pending(cx) {
+                self.report_save_error(error, cx);
+                return;
+            }
+            self.cancel_page_preview();
+        }
+        let operation_path = path.clone();
+        let worker = cx.background_executor().spawn(async move {
+            site.trash_entry(&content_root, &relative, kind)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |root, cx| {
+                let removed_selection = root.trashing_selected() && result.is_ok();
+                root.trash_task = None;
+                match result {
+                    Ok(()) => {
+                        if removed_selection {
+                            // Preserve any input queued before the editor was hidden.
+                            if let Err(error) = root.save_pending(cx) {
+                                root.report_save_error(error, cx);
+                            } else {
+                                root.selected = None;
+                                root.pending_leave = None;
+                                root.drawer_open = false;
+                                root.editor.update(cx, Editor::clear_document);
+                            }
+                        }
+                        root.source_writes
+                            .retain(|path, _| !path.starts_with(&operation_path));
+                        root.sidebar.update(cx, |sidebar, _| {
+                            sidebar.remove_expanded_folders(&operation_path);
+                        });
+                    }
+                    Err(error) => root.add_notice(
+                        format!("Could not move {} to Trash. {error}", operation_path.display()),
+                        cx,
+                    ),
+                }
+                root.refresh_files();
+                cx.notify();
+            });
+        });
+        self.trash_task = Some(TrashTask { path, _task: task });
+        cx.notify();
     }
 
     fn save_recovery_copy(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1150,6 +1299,15 @@ impl Root {
     }
 
     fn leave_conflict(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.trash_task.is_some()
+            && self
+                .pending_leave
+                .as_ref()
+                .is_some_and(|request| matches!(request.action, LeaveAction::Close))
+        {
+            self.add_notice("Wait for the move to Trash to finish.".into(), cx);
+            return;
+        }
         let Some(request) = self.pending_leave.take() else {
             return;
         };
@@ -1259,6 +1417,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme::color::Palette::for_window(window);
+        let moving_open_post = self.trashing_selected();
         div()
             .relative()
             .flex()
@@ -1295,9 +1454,15 @@ impl Render for Root {
                         let project_root = self.site.as_ref().map(|site| site.root.as_path());
                         ui::top_bar::file_breadcrumb(path, project_root, colors)
                     }))
-                    .child(self.editor.clone()),
+                    .children((!moving_open_post).then(|| self.editor.clone()))
+                    .children(moving_open_post.then(|| {
+                        div()
+                            .p(px(pt::LG))
+                            .text_color(colors.on_variant)
+                            .child("Moving to Trash…")
+                    })),
             )
-            .children(self.drawer_open.then(|| self.drawer.clone()))
+            .children((self.drawer_open && !moving_open_post).then(|| self.drawer.clone()))
             .children(self.render_quick_picker(cx, colors))
     }
 }
@@ -1772,7 +1937,7 @@ mod tests {
             ("dir-gallery", "new-folder-here", "reviews"),
             ("dir-gallery/reviews", "new-file-here", "a-review"),
         ] {
-            click_folder_command(&mut view, row, command);
+            click_tree_command(&mut view, row, command);
             view.simulate_input(name);
             view.simulate_keystrokes("enter");
             view.run_until_parked();
@@ -1787,14 +1952,14 @@ mod tests {
         });
     }
 
-    fn click_folder_command(
+    fn click_tree_command(
         view: &mut VisualTestContext,
-        folder: &'static str,
+        row: &'static str,
         command: &'static str,
     ) {
         let row = view
-            .debug_bounds(folder)
-            .expect("folder in the content tree");
+            .debug_bounds(row)
+            .expect("entry in the content tree");
         let center = row.center();
         let right = gpui::MouseButton::Right;
         let modifiers = gpui::Modifiers::none();
@@ -1804,6 +1969,53 @@ mod tests {
             .debug_bounds(command)
             .expect("folder context menu command");
         view.simulate_click(item.center(), gpui::Modifiers::none());
+    }
+
+    #[gpui::test]
+    #[ignore = "moves disposable files to the operating system Trash"]
+    fn file_tree_trashes_files_and_folders_after_confirmation(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("sidebar-trash");
+        let posts = fixture.dir.join("content/posts");
+        fs::write(posts.join("cover.png"), "bundle resource").unwrap();
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+        });
+        view.run_until_parked();
+
+        let folder = view.debug_bounds("dir-posts").unwrap();
+        view.simulate_click(folder.center(), gpui::Modifiers::none());
+        let file = "file:posts/first.md";
+        click_tree_command(&mut view, file, "trash-content-entry");
+        cx.simulate_prompt_answer("Cancel");
+        view.run_until_parked();
+        assert!(fixture.first.is_file());
+
+        click_tree_command(&mut view, file, "trash-content-entry");
+        cx.simulate_prompt_answer("Move to Trash");
+        view.run_until_parked();
+        assert!(!fixture.first.exists());
+        assert!(fixture.second.is_file());
+        assert!(view.debug_bounds(file).is_none());
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert!(root.read(cx).selected.is_none());
+        });
+
+        let row = view.debug_bounds("file:posts/second.md").unwrap();
+        view.simulate_click(row.center(), gpui::Modifiers::none());
+        type_pending_edit(&mut view);
+        click_tree_command(&mut view, "dir-posts", "trash-content-entry");
+        cx.simulate_prompt_answer("Move to Trash");
+        view.run_until_parked();
+        assert!(!posts.exists());
+        assert!(view.debug_bounds("dir-posts").is_none());
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert!(root.read(cx).selected.is_none());
+        });
     }
 
     #[gpui::test]
@@ -1819,11 +2031,11 @@ mod tests {
         });
         view.run_until_parked();
 
-        click_folder_command(&mut view, "content-root", "new-file-here");
+        click_tree_command(&mut view, "content-root", "new-file-here");
         view.simulate_input("discarded");
         view.simulate_keystrokes("escape");
         assert!(!empty.dir.join("content/discarded.md").exists());
-        click_folder_command(&mut view, "content-root", "new-file-here");
+        click_tree_command(&mut view, "content-root", "new-file-here");
         view.simulate_input("welcome");
         view.simulate_keystrokes("enter");
         view.run_until_parked();
@@ -1974,7 +2186,7 @@ mod tests {
             view.debug_bounds("breadcrumb:persian/posts/persian.md")
                 .is_some()
         );
-        click_folder_command(&mut view, "dir-persian/posts", "new-bundle-here");
+        click_tree_command(&mut view, "dir-persian/posts", "new-bundle-here");
         view.simulate_input("spring");
         assert!(view.debug_bounds("new-entry-destination").is_some());
         view.simulate_keystrokes("enter");

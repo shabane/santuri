@@ -1,4 +1,4 @@
-//! Collapsible content tree with folder actions.
+//! Collapsible content tree with file and folder actions.
 
 use std::collections::BTreeSet;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::Root;
-use crate::hugo::NewEntryKind;
+use crate::hugo::{ContentEntryKind, NewEntryKind};
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
 use crate::ui::{icons, text_field::TextField};
@@ -75,15 +75,16 @@ struct TreeRoot {
     nodes: Vec<Node>,
 }
 
-struct FolderPopup {
+struct EntryPopup {
     root: PathBuf,
-    folder: PathBuf,
+    relative: PathBuf,
+    kind: ContentEntryKind,
     position: Point<Pixels>,
     previous_focus: Option<FocusHandle>,
-    state: FolderPopupState,
+    state: EntryPopupState,
 }
 
-enum FolderPopupState {
+enum EntryPopupState {
     Menu(FocusHandle),
     Name {
         kind: NewEntryKind,
@@ -95,7 +96,7 @@ enum FolderPopupState {
 pub struct Sidebar {
     root: Option<Entity<Root>>,
     expanded: BTreeSet<PathBuf>,
-    popup: Option<FolderPopup>,
+    popup: Option<EntryPopup>,
     outlining: bool,
     editor_observed: bool,
     outline_focus: Option<FocusHandle>,
@@ -208,6 +209,10 @@ impl Sidebar {
         self.outlining = false;
     }
 
+    pub(crate) fn remove_expanded_folders(&mut self, path: &Path) {
+        self.expanded.retain(|entry| !entry.starts_with(path));
+    }
+
     fn select_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(root) = self.root.clone() {
             root.update(cx, |root, cx| root.open_file(path, window, cx));
@@ -222,10 +227,11 @@ impl Sidebar {
         }
     }
 
-    fn open_folder_menu(
+    fn open_entry_menu(
         &mut self,
         root: PathBuf,
-        folder: PathBuf,
+        relative: PathBuf,
+        kind: ContentEntryKind,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -236,12 +242,13 @@ impl Sidebar {
         };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        self.popup = Some(FolderPopup {
+        self.popup = Some(EntryPopup {
             root,
-            folder,
+            relative,
+            kind,
             position: event.position,
             previous_focus,
-            state: FolderPopupState::Menu(focus),
+            state: EntryPopupState::Menu(focus),
         });
         cx.stop_propagation();
         cx.notify();
@@ -256,6 +263,19 @@ impl Sidebar {
         }
     }
 
+    fn confirm_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = &self.popup else {
+            return;
+        };
+        let (content_root, relative, kind) = (popup.root.clone(), popup.relative.clone(), popup.kind);
+        self.close_popup(window, cx);
+        if let Some(root) = self.root.clone() {
+            root.update(cx, |root, cx| {
+                root.confirm_trash(content_root, relative, kind, window, cx);
+            });
+        }
+    }
+
     fn prompt_for_name(&mut self, kind: NewEntryKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(popup) = &mut self.popup else { return };
         let sidebar = cx.weak_entity();
@@ -263,7 +283,7 @@ impl Sidebar {
             let mut field = TextField::new("new-content-name", false, cx);
             field.set_on_edit(Box::new(move |_, _, cx| {
                 let _ = sidebar.update(cx, |sidebar, cx| {
-                    if let Some(FolderPopupState::Name { error, .. }) =
+                    if let Some(EntryPopupState::Name { error, .. }) =
                         sidebar.popup.as_mut().map(|popup| &mut popup.state)
                     {
                         *error = None;
@@ -274,7 +294,7 @@ impl Sidebar {
             field
         });
         window.focus(&field.read(cx).focus_handle(cx), cx);
-        popup.state = FolderPopupState::Name {
+        popup.state = EntryPopupState::Name {
             kind,
             field,
             error: None,
@@ -283,10 +303,10 @@ impl Sidebar {
     }
 
     fn submit_new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(FolderPopup {
+        let Some(EntryPopup {
             root: content_root,
-            folder,
-            state: FolderPopupState::Name { kind, field, error },
+            relative: folder,
+            state: EntryPopupState::Name { kind, field, error },
             ..
         }) = &mut self.popup
         else {
@@ -310,14 +330,14 @@ impl Sidebar {
         }
     }
 
-    fn render_folder_popup(
+    fn render_entry_popup(
         &self,
         cx: &mut Context<Self>,
         colors: Palette,
     ) -> Option<impl IntoElement> {
         let popup = self.popup.as_ref()?;
         let frame = div()
-            .id("folder-popup")
+            .id("content-entry-popup")
             .occlude()
             .flex()
             .flex_col()
@@ -336,7 +356,7 @@ impl Sidebar {
                     "enter"
                         if matches!(
                             this.popup.as_ref().map(|popup| &popup.state),
-                            Some(FolderPopupState::Name { .. })
+                            Some(EntryPopupState::Name { .. })
                         ) =>
                     {
                         this.submit_new_entry(window, cx);
@@ -347,7 +367,7 @@ impl Sidebar {
                 cx.stop_propagation();
             }));
         let panel = match &popup.state {
-            FolderPopupState::Menu(focus) => {
+            EntryPopupState::Menu(focus) => {
                 let action =
                     |id: &'static str, label: &'static str, kind, cx: &mut Context<Self>| {
                         div()
@@ -362,33 +382,28 @@ impl Sidebar {
                             .cursor_pointer()
                             .hover(|style| style.bg(colors.container))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.prompt_for_name(kind, window, cx);
+                                if let Some(kind) = kind {
+                                    this.prompt_for_name(kind, window, cx);
+                                } else {
+                                    this.confirm_trash(window, cx);
+                                }
                             }))
                             .child(label)
                     };
-                frame
-                    .w(px(192.0))
-                    .track_focus(focus)
-                    .child(action(
-                        "new-file-here",
-                        "New Markdown File…",
-                        NewEntryKind::File,
-                        cx,
-                    ))
-                    .child(action(
-                        "new-bundle-here",
-                        "New Page Bundle…",
-                        NewEntryKind::Bundle,
-                        cx,
-                    ))
-                    .child(action(
-                        "new-folder-here",
-                        "New Folder…",
-                        NewEntryKind::Folder,
-                        cx,
-                    ))
+                let mut menu = frame.w(px(192.0)).track_focus(focus);
+                if popup.kind == ContentEntryKind::Folder {
+                    menu = menu.children([
+                        action("new-file-here", "New Markdown File…", Some(NewEntryKind::File), cx),
+                        action("new-bundle-here", "New Page Bundle…", Some(NewEntryKind::Bundle), cx),
+                        action("new-folder-here", "New Folder…", Some(NewEntryKind::Folder), cx),
+                    ]);
+                }
+                menu.children(
+                    (!popup.relative.as_os_str().is_empty())
+                        .then(|| action("trash-content-entry", "Move to Trash…", None, cx)),
+                )
             }
-            FolderPopupState::Name { kind, field, error } => frame
+            EntryPopupState::Name { kind, field, error } => frame
                 .w(px(256.0))
                 .child(div().title_md().child(match kind {
                     NewEntryKind::File => "New Markdown File",
@@ -444,18 +459,18 @@ impl Sidebar {
 
     fn popup_destination(
         &self,
-        popup: &FolderPopup,
+        popup: &EntryPopup,
         kind: NewEntryKind,
         name: &str,
         cx: &Context<Self>,
     ) -> String {
-        let directory = popup.root.join(&popup.folder);
+        let directory = popup.root.join(&popup.relative);
         self.root.as_ref().map_or_else(
             || directory.display().to_string(),
             |root| {
                 let root = root.read(cx);
                 let path = root
-                    .new_entry_path(&popup.root, &popup.folder, name, kind)
+                    .new_entry_path(&popup.root, &popup.relative, name, kind)
                     .unwrap_or_else(|_| directory.clone());
                 let relative = root
                     .site_ref()
@@ -497,7 +512,9 @@ impl Sidebar {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event, window, cx| {
-                    this.open_folder_menu(root_path.clone(), popup_path.clone(), event, window, cx);
+                    this.open_entry_menu(
+                        root_path.clone(), popup_path.clone(), ContentEntryKind::Folder, event, window, cx,
+                    );
                 }),
             )
             .role(Role::Button)
@@ -559,7 +576,7 @@ impl Sidebar {
         for node in nodes {
             match node {
                 Node::File(entry) => out.push(
-                    self.file_row(entry, selected == Some(&entry.path), depth, cx, colors)
+                    self.file_row(root, entry, selected == Some(&entry.path), depth, cx, colors)
                         .into_any_element(),
                 ),
                 Node::Dir {
@@ -590,6 +607,7 @@ impl Sidebar {
 
     fn file_row(
         &self,
+        root: &TreeRoot,
         entry: &crate::hugo::FileEntry,
         active: bool,
         depth: usize,
@@ -597,13 +615,27 @@ impl Sidebar {
         colors: Palette,
     ) -> Stateful<Div> {
         let path = entry.path.clone();
+        let root_path = root.path.clone();
+        let relative = entry.rel.clone();
         let (bg, fg) = if active {
             (colors.container, colors.on_surface)
         } else {
             (colors.sidebar, colors.on_variant)
         };
+        let id = format!("file-{}", entry.path.display());
+        let label = entry.rel.to_string_lossy().replace(MAIN_SEPARATOR, "/");
+        let debug = format!("file:{}{label}", root.dir_prefix);
         div()
-            .id(format!("file-{}", entry.path.display()))
+            .id(id)
+            .debug_selector(move || debug.clone().into())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event, window, cx| {
+                    this.open_entry_menu(
+                        root_path.clone(), relative.clone(), ContentEntryKind::File, event, window, cx,
+                    );
+                }),
+            )
             .role(Role::Button)
             .aria_label(entry.title.clone())
             .flex()
@@ -715,7 +747,9 @@ impl Render for Sidebar {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event, window, cx| {
-                            this.open_folder_menu(path.clone(), PathBuf::new(), event, window, cx);
+                            this.open_entry_menu(
+                                path.clone(), PathBuf::new(), ContentEntryKind::Folder, event, window, cx,
+                            );
                         }),
                     )
                     .px(px(pt::SM))
@@ -818,7 +852,7 @@ impl Render for Sidebar {
                         }),
                 )
             })
-            .children(self.render_folder_popup(cx, colors))
+            .children(self.render_entry_popup(cx, colors))
     }
 }
 

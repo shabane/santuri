@@ -7,6 +7,7 @@ pub mod creation;
 pub mod document;
 pub mod frontmatter;
 pub mod project;
+mod removal;
 pub mod server;
 
 #[allow(unused_imports)]
@@ -16,6 +17,7 @@ pub use document::OpenDoc;
 pub use frontmatter::FmFormat;
 pub use frontmatter::Frontmatter;
 pub use project::{ContentRoot, FileEntry, ResolvedProject, resolve_project, scan_content_root};
+pub(crate) use removal::ContentEntryKind;
 #[allow(unused_imports)]
 pub use server::{HugoPagePreview, PreviewCheckpoint};
 pub use server::{HugoServer, open_browser};
