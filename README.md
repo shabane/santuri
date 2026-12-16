@@ -8,7 +8,7 @@ Download the x86_64 AppImage and matching `.sha256` file from the [Linux AppImag
 
 ```sh
 # Substitute the downloaded version.
-version=0.2.2
+version=0.2.3
 app="Santuri-$version-x86_64.AppImage"
 sha256sum --check "$app.sha256"
 chmod +x "$app"
