@@ -2118,42 +2118,16 @@ impl Editor {
             if style.code {
                 font = mono_font(font);
             }
-            let (color, underline, background_color, strikethrough) = if style.code {
-                (
-                    base_color,
-                    None,
-                    Some(colors.container_high.into()),
-                    None,
-                )
-            } else if style.link {
-                (
-                    colors.primary.into(),
-                    Some(gpui::UnderlineStyle {
-                        color: Some(colors.primary.into()),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                    None,
-                    None,
-                )
-            } else {
-                (base_color, None, None, None)
-            };
-            let strikethrough = if style.strikethrough {
-                Some(gpui::StrikethroughStyle {
-                    color: Some(base_color),
-                    thickness: px(1.0),
-                })
-            } else {
-                strikethrough
-            };
             runs.push(TextRun {
                 len: range.end - range.start,
                 font,
-                color,
-                background_color,
-                underline,
-                strikethrough,
+                color: base_color,
+                background_color: style.code.then(|| colors.container_high.into()),
+                underline: None,
+                strikethrough: style.strikethrough.then_some(gpui::StrikethroughStyle {
+                    color: Some(base_color),
+                    thickness: px(1.0),
+                }),
             });
             cursor = range.end;
         }
@@ -3383,12 +3357,35 @@ struct RowPaint {
     raw: Option<ShapedLine>,
     bold_ranges: Vec<Range<usize>>,
     italic_ranges: Vec<Range<usize>>,
+    link_ranges: Vec<Range<usize>>,
     text_color: gpui::Hsla,
+    link_color: gpui::Hsla,
     /// Selection x-ranges in row-local visual coords (possibly several).
     sel_quads: Vec<(Pixels, Pixels)>,
     /// Caret x in row-local visual coords, if the caret is on this row.
     cursor_x: Option<Pixels>,
     origin_x: Pixels,
+}
+
+fn link_underlines(row: &bidi::VisualRow, links: &[Range<usize>]) -> Vec<(Pixels, Pixels)> {
+    let mut underlines = Vec::new();
+    for link in links {
+        let mut segments: Vec<(Pixels, Pixels)> = Vec::new();
+        for (start, end) in bidi::selection_quads(row, link.start, link.end) {
+            if start >= end {
+                continue;
+            }
+            if let Some((_, previous_end)) = segments.last_mut()
+                && start <= *previous_end + px(0.01)
+            {
+                *previous_end = (*previous_end).max(end);
+            } else {
+                segments.push((start, end));
+            }
+        }
+        underlines.extend(segments);
+    }
+    underlines
 }
 
 impl RowPaint {
@@ -3408,17 +3405,19 @@ impl RowPaint {
                 .get(first)
                 .is_some_and(|range| range.start < piece_end)
         };
-        let is_italic = |glyph: &gpui::ShapedGlyph| {
+        let has_style = |glyph: &gpui::ShapedGlyph, ranges: &[Range<usize>]| {
             !glyph.is_emoji
-                && self
-                    .italic_ranges
+                && ranges
                     .iter()
                     .any(|r| r.contains(&(byte_start + glyph.index)))
         };
         let italic = cx.try_global::<ItalicGlyphs>().is_some() && overlaps(&self.italic_ranges);
-        if italic {
-            // Keep the original layout and decorations for GPUI, omitting
-            // only the glyphs that will be painted with a slanted mask.
+        let links = overlaps(&self.link_ranges);
+        let is_italic = |glyph: &gpui::ShapedGlyph| italic && has_style(glyph, &self.italic_ranges);
+        let is_link = |glyph: &gpui::ShapedGlyph| links && has_style(glyph, &self.link_ranges);
+        if italic || links {
+            // GPUI advances through decoration runs in logical byte order.
+            // Paint links by glyph index so their color follows visual RTL text.
             let mut plain = shaped.clone();
             *plain = std::sync::Arc::new(gpui::LineLayout {
                 font_size: shaped.font_size,
@@ -3434,7 +3433,7 @@ impl RowPaint {
                         glyphs: run
                             .glyphs
                             .iter()
-                            .filter(|glyph| !is_italic(glyph))
+                            .filter(|glyph| !is_italic(glyph) && !is_link(glyph))
                             .cloned()
                             .collect(),
                     })
@@ -3444,7 +3443,7 @@ impl RowPaint {
         } else {
             let _ = shaped.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
         }
-        if !italic && !overlaps(&self.bold_ranges) {
+        if !italic && !links && !overlaps(&self.bold_ranges) {
             return;
         }
 
@@ -3456,9 +3455,13 @@ impl RowPaint {
         window.paint_layer(|window| {
             for run in &shaped.runs {
                 for glyph in &run.glyphs {
-                    let byte = byte_start + glyph.index;
-                    let bold =
-                        !glyph.is_emoji && self.bold_ranges.iter().any(|r| r.contains(&byte));
+                    let bold = has_style(glyph, &self.bold_ranges);
+                    let link = is_link(glyph);
+                    let color = if link {
+                        self.link_color
+                    } else {
+                        self.text_color
+                    };
                     let glyph_origin = origin + glyph.position + point(px(0.0), baseline);
                     if let Some(italic) = rasterizer.filter(|_| is_italic(glyph)) {
                         let rtl = shaped.text[glyph.index..]
@@ -3471,7 +3474,7 @@ impl RowPaint {
                             run.font_id,
                             glyph,
                             shaped.font_size,
-                            self.text_color,
+                            color,
                             rtl,
                         );
                         if bold {
@@ -3481,18 +3484,29 @@ impl RowPaint {
                                 run.font_id,
                                 glyph,
                                 shaped.font_size,
-                                self.text_color,
+                                color,
                                 rtl,
                             );
                         }
-                    } else if bold {
-                        let _ = window.paint_glyph(
-                            glyph_origin + bold_offset,
-                            run.font_id,
-                            glyph.id,
-                            shaped.font_size,
-                            self.text_color,
-                        );
+                    } else {
+                        if link {
+                            let _ = window.paint_glyph(
+                                glyph_origin,
+                                run.font_id,
+                                glyph.id,
+                                shaped.font_size,
+                                color,
+                            );
+                        }
+                        if bold {
+                            let _ = window.paint_glyph(
+                                glyph_origin + bold_offset,
+                                run.font_id,
+                                glyph.id,
+                                shaped.font_size,
+                                color,
+                            );
+                        }
                     }
                 }
             }
@@ -3621,7 +3635,9 @@ impl Element for BodyRow {
                 raw: vp.raw,
                 bold_ranges: Vec::new(),
                 italic_ranges: Vec::new(),
+                link_ranges: Vec::new(),
                 text_color: style.color,
+                link_color: colors.primary.into(),
                 sel_quads,
                 cursor_x,
                 origin_x,
@@ -3641,6 +3657,7 @@ impl Element for BodyRow {
         let disp_start = disp_start.min(disp_end);
         let mut bold_ranges = Vec::new();
         let mut italic_ranges = Vec::new();
+        let mut link_ranges = Vec::new();
         for (range, style) in view.runs.iter().filter_map(|run| {
             let start = run.range.start.max(disp_start);
             let end = run.range.end.min(disp_end);
@@ -3650,7 +3667,10 @@ impl Element for BodyRow {
                 bold_ranges.push(range.clone());
             }
             if style.italic {
-                italic_ranges.push(range);
+                italic_ranges.push(range.clone());
+            }
+            if style.link {
+                link_ranges.push(range);
             }
         }
         let base_font = if self.mono {
@@ -3738,7 +3758,9 @@ impl Element for BodyRow {
             raw: vp.raw,
             bold_ranges,
             italic_ranges,
+            link_ranges,
             text_color: style.color,
+            link_color: colors.primary.into(),
             sel_quads,
             cursor_x,
             origin_x,
@@ -3827,6 +3849,20 @@ impl Element for BodyRow {
                     window,
                     cx,
                 );
+            }
+        }
+        if !paint.link_ranges.is_empty()
+            && let Some(shaped) = paint.raw.as_ref().or_else(|| paint.pieces.first())
+        {
+            let y =
+                bounds.top() + gpui::underline_y_offset(self.height, shaped.ascent, shaped.descent);
+            let underline = gpui::UnderlineStyle {
+                color: Some(paint.link_color),
+                thickness: px(1.0),
+                wavy: false,
+            };
+            for (start, end) in link_underlines(&paint.vrow, &paint.link_ranges) {
+                window.paint_underline(point(x + start, y), end - start, &underline);
             }
         }
         let ed = self.editor.read(cx);
@@ -3924,6 +3960,73 @@ fn byte_col(s: &str, col: usize) -> usize {
 mod ui_key_tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_underlines_follow_the_painted_labels() {
+        let platform = gpui_platform::current_platform(true);
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            Some("link_underlines_follow_the_painted_labels"),
+            platform.text_system(),
+        );
+        cx.update(|cx| crate::theme::register_fonts(cx).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_doc(
+            dir.path(),
+            "links.md",
+            "> - [مقدمه](#intro)\n\nسلام abc [DEF دنیا](#top) پایانی\n\nSee [the docs](#docs) first",
+        );
+        let doc = OpenDoc::load(&path).unwrap();
+        let window = cx.add_window(|_, cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor
+        });
+        let mut view = VisualTestContext::from_window(window.into(), &mut cx);
+        view.run_until_parked();
+
+        view.update(|window, cx| {
+            let editor = window.root::<Editor>().flatten().unwrap();
+            let editor = editor.read(cx);
+            let scale = window.scale_factor();
+            let strokes = window.painted_underlines();
+            for (line, expected_strokes) in [(0, 1), (2, 2), (4, 1)] {
+                let line_view = editor.line_view(line).unwrap();
+                let label = &line_view
+                    .runs
+                    .iter()
+                    .find(|run| run.style.link)
+                    .unwrap()
+                    .range;
+                let (bounds, row) = &editor.row_geoms[&RowKey::Body { line, byte_start: 0 }];
+                let row_strokes: Vec<_> = strokes
+                    .iter()
+                    .filter(|stroke| {
+                        let y = stroke.bounds.origin.y.0 / scale;
+                        y > f32::from(bounds.top()) && y < f32::from(bounds.bottom())
+                    })
+                    .collect();
+                assert_eq!(row_strokes.len(), expected_strokes, "line {line}");
+                let left = Editor::row_origin_x(bounds, row, is_rtl_line(&line_view.display));
+                for piece in row.pieces.iter().filter(|piece| piece.width > px(2.0)) {
+                    let center = f32::from(left + piece.x + piece.width / 2.0) * scale;
+                    let underlined = row_strokes.iter().any(|stroke| {
+                        stroke.bounds.origin.x.0 <= center && center <= stroke.bounds.right().0
+                    });
+                    assert_eq!(
+                        underlined,
+                        label.contains(&piece.byte_range.start),
+                        "line {line}"
+                    );
+                }
+                for stroke in row_strokes {
+                    assert!(stroke.bounds.origin.x.0 >= f32::from(left) * scale - 1.0);
+                    assert!(stroke.bounds.right().0 <= f32::from(left + row.width) * scale + 1.0);
+                }
+            }
+        });
+    }
 
     #[gpui::test]
     fn conflicting_draft_and_body_edits_remain_pending(cx: &mut TestAppContext) {
