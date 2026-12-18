@@ -768,7 +768,10 @@ impl Editor {
             } else {
                 mods.control && !mods.alt
             };
-        if key == "enter" && !mods.alt && (mods.control || (mac && mods.platform)) {
+        if key == "enter"
+            && !mods.alt
+            && (mods.control || (mac && mods.platform) || (shift && !mods.platform))
+        {
             self.insert_newline(true, cx);
         } else if word {
             match key {
@@ -917,14 +920,24 @@ impl Editor {
             return;
         }
         let (l, c) = self.cursor;
-        if c > 0 {
+        let quote_prefix = markdown::quote_prefix(&self.lines[l]).0;
+        let at_quote_start = !self.show_markdown
+            && !quote_prefix.is_empty()
+            && c <= quote_prefix.len();
+        let previous = if c == 0 || at_quote_start {
+            self.adjacent_body_line(l, false)
+                .filter(|&line| c == 0 || self.hard_break_at(line) > 0)
+        } else {
+            None
+        };
+        if let Some(previous) = previous {
+            self.join_lines(previous, l);
+        } else if c > 0 {
             let (pre, post) = split_at(&self.lines[l], c);
             let mut chars: Vec<char> = pre.chars().collect();
             chars.pop();
             self.lines[l] = format!("{}{}", chars.into_iter().collect::<String>(), post);
             self.cursor = (l, c - 1);
-        } else if let Some(previous) = self.adjacent_body_line(l, false) {
-            self.join_lines(previous, l);
         } else {
             return;
         }
@@ -1020,24 +1033,35 @@ impl Editor {
         if let Some(view) = self.line_view(line) {
             return view.hard_break;
         }
-        let source = &self.lines[line];
-        let suffix = markdown::hard_break_suffix(source);
-        if suffix > 0
-            && markdown::block_content(source).0 == Block::Text
-            && self.lines.get(line + 1).is_some_and(|next| {
-                markdown::block_content(next).0 == Block::Text
-                    && markdown::parse_image_block(next).is_none()
-            })
-        {
-            let kinds = markdown::line_kinds(&self.lines);
-            if kinds[line] == LineKind::Text
-                && kinds[line + 1] == LineKind::Text
-                && !self.paragraph_separator(line + 1, Some(&kinds))
-            {
-                return suffix;
-            }
+        let suffix = markdown::hard_break_suffix(&self.lines[line]);
+        if suffix > 0 && self.hard_break_can_continue(line, &markdown::line_kinds(&self.lines)) {
+            suffix
+        } else {
+            0
         }
-        0
+    }
+
+    fn hard_break_can_continue(&self, line: usize, kinds: &[LineKind]) -> bool {
+        if kinds.get(line) != Some(&LineKind::Text) || kinds.get(line + 1) != Some(&LineKind::Text)
+        {
+            return false;
+        }
+        let source = &self.lines[line];
+        let next = &self.lines[line + 1];
+        match (
+            markdown::block_content(source).0,
+            markdown::block_content(next).0,
+        ) {
+            (Block::Text, Block::Text) => {
+                markdown::parse_image_block(next).is_none()
+                    && !self.paragraph_separator(line + 1, Some(kinds))
+            }
+            (Block::Quote, Block::Quote) => {
+                let (prefix, depth) = markdown::quote_prefix(source);
+                prefix.len() < source.len() && depth == markdown::quote_prefix(next).1
+            }
+            _ => false,
+        }
     }
 
     fn hidden_hard_break(&self, line: usize) -> usize {
@@ -1055,7 +1079,12 @@ impl Editor {
         self.lines.drain(line + 1..next);
         self.lines[line].truncate(end);
         let col = self.lines[line].chars().count();
-        self.lines[line].push_str(&tail);
+        let tail = if suffix > 0 && next == line + 1 {
+            &tail[markdown::quote_prefix(&tail).0.len()..]
+        } else {
+            &tail
+        };
+        self.lines[line].push_str(tail);
         self.set_position((line, col));
     }
 
@@ -1072,22 +1101,39 @@ impl Editor {
         let (l, c) = self.cursor;
         let source = &self.lines[l];
         let image = self.cursor_line_is_image();
+        let outside_fence = markdown::line_kinds(&self.lines)[l] == LineKind::Text;
+        let hard_break = hard
+            && !image
+            && outside_fence
+            && matches!(markdown::block_content(source).0, Block::Text | Block::Quote);
+        let quote_prefix = if hard_break {
+            markdown::quote_prefix(source).0
+        } else {
+            ""
+        };
         // Keep a picture intact and open the next row below it.
         let (pre, post) = if image {
             (source.as_str(), "")
         } else {
-            split_at(source, c)
+            split_at(source, c.max(quote_prefix.len()))
         };
-        let (mut pre, post) = (pre.to_string(), post.to_string());
-        let outside_fence = markdown::line_kinds(&self.lines)[l] == LineKind::Text;
-        if hard
-            && !image
-            && outside_fence
-            && markdown::block_content(source).0 == Block::Text
-            && markdown::hard_break_suffix(&pre) == 0
-        {
-            pre.push_str("  ");
+        let mut pre = pre.to_string();
+        if hard_break && markdown::hard_break_suffix(&pre[quote_prefix.len()..]) == 0 {
+            if pre[quote_prefix.len()..].trim().is_empty() {
+                // A whitespace-only row would start a new Markdown paragraph.
+                pre.truncate(quote_prefix.len());
+                pre.push('\\');
+            } else {
+                pre.push_str("  ");
+            }
         }
+        let mut continuation = quote_prefix.to_string();
+        if continuation.ends_with('>') {
+            continuation.push(' ');
+        }
+        let next_column = continuation.len();
+        continuation.push_str(post);
+        let split_content = !post.is_empty();
         let paragraph_break = !hard
             && outside_fence
             && (image || (markdown::is_unindented_prose(source) && !pre.is_empty()));
@@ -1100,13 +1146,13 @@ impl Editor {
                 .lines
                 .get(next)
                 .is_some_and(|line| markdown::is_blank_line(line));
-            if !post.is_empty() || !existing_separator {
+            if split_content || !existing_separator {
                 self.lines.insert(next, String::new());
             }
             next += 1;
         }
-        self.lines.insert(next, post);
-        self.set_position((next, 0));
+        self.lines.insert(next, continuation);
+        self.set_position((next, next_column));
         self.after_edit(cx);
     }
 
@@ -1115,10 +1161,8 @@ impl Editor {
             is_rtl_line(&self.title)
         } else {
             let line = self.cursor.0;
-            is_rtl_line(
-                self.line_view(line)
-                    .map_or(&self.lines[line], |view| &view.display),
-            )
+            self.line_view(line)
+                .map_or_else(|| is_rtl_line(&self.lines[line]), |view| view.rtl)
         }
     }
 
@@ -2514,7 +2558,8 @@ impl Editor {
             .row_geoms
             .get(&key)
             .map_or(display.len(), |(bounds, row)| {
-                let local = x - self.row_x_for_key(key, bounds, row, is_rtl_line(display));
+                let rtl = view.map_or_else(|| is_rtl_line(display), |view| view.rtl);
+                let local = x - self.row_x_for_key(key, bounds, row, rtl);
                 let byte = if inside {
                     row.pieces
                         .iter()
@@ -2956,7 +3001,7 @@ impl Render for Editor {
             None => true,
         };
         if stale_views {
-            let views: Vec<LineView> = self
+            let mut views: Vec<LineView> = self
                 .lines
                 .iter()
                 .enumerate()
@@ -2964,17 +3009,23 @@ impl Render for Editor {
                     // Inside fences Markdown is literal (`*` is not italic,
                     // `<…>` is not HTML): paint the raw text. Fence lines
                     // themselves never get inline styling either.
-                    if kinds.get(idx).is_some_and(|k| *k != markdown::LineKind::Text) {
+                    if kinds[idx] != LineKind::Text {
                         LineView::plain(l)
                     } else {
-                        let continues = kinds.get(idx + 1) == Some(&LineKind::Text)
-                            && markdown::block_content(&self.lines[idx + 1]).0 == Block::Text
-                            && self.image_block(idx + 1).is_none()
-                            && !self.paragraph_separator(idx + 1, Some(&kinds));
+                        let continues = markdown::hard_break_suffix(l) > 0
+                            && self.hard_break_can_continue(idx, &kinds);
                         markdown::document_line_view(l, self.show_markdown, continues)
                     }
                 })
                 .collect();
+            for paragraph in views.split_inclusive_mut(|view| view.hard_break == 0) {
+                let rtl = bidi::first_strong_is_rtl(
+                    paragraph.iter().flat_map(|view| view.display.chars()),
+                );
+                for view in paragraph {
+                    view.rtl = rtl;
+                }
+            }
             self.view_cache = Some((rev, views));
         }
         let stale_wrap = match &self.wrap_cache {
@@ -3013,7 +3064,7 @@ impl Render for Editor {
                     None,
                 );
                 let available = (wrap - inset).max(px(1.0));
-                let rtl = is_rtl_line(display);
+                let rtl = view.rtl;
                 all.push(Self::split_rows(&shaped, available, |start, end| {
                     let runs = Self::display_runs(
                         view, start, end, font.clone(), style.color, colors,
@@ -3112,7 +3163,7 @@ impl Render for Editor {
                 .map(|v| v.display.clone())
                 .unwrap_or_else(|| self.lines[idx].clone());
             let (font_size, height) = block_metrics(block);
-            let rtl = is_rtl_line(&display);
+            let rtl = view.is_some_and(|view| view.rtl);
             let inset = block_inset(block, self.show_markdown);
             // Clone the cached row ranges (small vec); the wrap cache itself
             // stays borrowed-free for the rest of the frame. Ranges are in
@@ -3741,7 +3792,7 @@ impl Element for BodyRow {
         };
         let runs = Editor::display_runs(&view, disp_start, disp_end, base_font, style.color, colors);
         let slice: SharedString = view.display[disp_start..disp_end].to_string().into();
-        let rtl = is_rtl_line(&view.display);
+        let rtl = view.rtl;
         let shaped = bidi::shape_in_paragraph(window.text_system(), slice, self.font_size, &runs, rtl);
         let vp = bidi::shaped_visual_pieces_in_paragraph(&shaped, Some(rtl));
         let vrow = &vp.vrow;
@@ -4402,6 +4453,49 @@ mod ui_key_tests {
     }
 
     #[gpui::test]
+    async fn hard_break_shortcuts_continue_a_persian_quote(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join("santuri-quote-hard-break");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_doc(&dir, "post.md", "> سلامدنیا");
+        let doc = OpenDoc::load(&path).unwrap();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(cx);
+            editor.open(doc, cx);
+            editor.set_position((0, 6));
+            editor
+        });
+        let window = cx
+            .update(|cx| {
+                crate::bind_shortcuts(cx);
+                let editor = editor.clone();
+                cx.open_window(gpui::WindowOptions::default(), move |_, _| editor)
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        for key in ["ctrl-enter", "shift-enter"] {
+            cx.run_until_parked();
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(
+                editor.read_with(&cx, |ed, _| ed.lines.clone()),
+                ["> سلام  ", "> دنیا"],
+                "{key}"
+            );
+            assert_eq!(editor.read_with(&cx, |ed, _| ed.cursor), (1, 2));
+            let first = cx.debug_bounds("row-0-0").unwrap();
+            let second = cx.debug_bounds("row-1-0").unwrap();
+            assert_eq!(first.bottom(), second.top());
+            assert_eq!(first.right(), second.right());
+            cx.simulate_keystrokes("backspace");
+            assert_eq!(editor.read_with(&cx, |ed, _| ed.lines.clone()), ["> سلامدنیا"]);
+        }
+        cx.simulate_keystrokes("shift-enter shift-enter ctrl-s");
+        assert_eq!(OpenDoc::load(&path).unwrap().body, "> سلام  \n> \\\n> دنیا");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
     fn enter_reuses_an_existing_separator_and_reopens_a_trailing_paragraph(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join("santuri-enter-paragraph");
         std::fs::create_dir_all(&dir).unwrap();
@@ -4475,6 +4569,12 @@ mod ui_key_tests {
                 editor.insert_newline(hard, cx);
                 editor.save_now(cx).unwrap();
             }
+            let quote = write_doc(&content, "quote.md", "> سلامدنیا");
+            editor.open(OpenDoc::load(&quote).unwrap(), cx);
+            editor.set_position((0, 6));
+            editor.insert_newline(true, cx);
+            editor.insert_newline(true, cx);
+            editor.save_now(cx).unwrap();
             editor
         });
         let output = std::process::Command::new("hugo")
@@ -4488,8 +4588,10 @@ mod ui_key_tests {
         );
         let paragraph = std::fs::read_to_string(dir.join("public/paragraph/index.html")).unwrap();
         let line = std::fs::read_to_string(dir.join("public/line/index.html")).unwrap();
+        let quote = std::fs::read_to_string(dir.join("public/quote/index.html")).unwrap();
         assert_eq!(paragraph.trim(), "<p>سلام</p>\n<p>دنیا</p>");
         assert_eq!(line.trim(), "<p>سلام<br>\nدنیا</p>");
+        assert_eq!(quote.trim(), "<blockquote>\n<p>سلام<br>\n<br>\nدنیا</p>\n</blockquote>");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

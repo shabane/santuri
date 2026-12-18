@@ -127,6 +127,8 @@ pub struct LineView {
     pub block: Block,
     /// Bytes of Markdown hard-break syntax at the end of this line.
     pub hard_break: usize,
+    /// Base direction of the paragraph in the editor canvas.
+    pub rtl: bool,
     pub src_to_disp: Vec<(usize, usize)>,
     pub disp_to_src: Vec<(usize, usize)>,
 }
@@ -146,6 +148,7 @@ impl LineView {
             runs: Vec::new(),
             block: Block::Text,
             hard_break: 0,
+            rtl: false,
             src_to_disp,
             disp_to_src,
         }
@@ -241,7 +244,7 @@ pub fn is_unindented_prose(source: &str) -> bool {
 
 /// Render a text line and retain the source offsets for a hidden hard break.
 pub fn document_line_view(source: &str, show_markers: bool, has_next: bool) -> LineView {
-    let hard_break = if has_next && block_content(source).0 == Block::Text {
+    let hard_break = if has_next && matches!(block_content(source).0, Block::Text | Block::Quote) {
         hard_break_suffix(source)
     } else {
         0
@@ -342,6 +345,19 @@ pub fn block_content(source: &str) -> (Block, Range<usize>) {
         return (block, start..start + trimmed.len());
     }
     (block, start..end)
+}
+
+pub fn quote_prefix(mut source: &str) -> (&str, usize) {
+    let original = source;
+    let mut depth = 0;
+    loop {
+        let (block, content) = block_content(source);
+        if block != Block::Quote {
+            return (&original[..original.len() - source.len()], depth);
+        }
+        source = &source[content.start..];
+        depth += 1;
+    }
 }
 
 fn inline_view(source: &str) -> LineView {
@@ -596,6 +612,7 @@ fn inline_view(source: &str) -> LineView {
         runs,
         block: Block::Text,
         hard_break: 0,
+        rtl: false,
         src_to_disp,
         disp_to_src,
     }

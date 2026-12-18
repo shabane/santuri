@@ -8,7 +8,7 @@ Download the x86_64 AppImage and matching `.sha256` file from the [Linux AppImag
 
 ```sh
 # Substitute the downloaded version.
-version=0.2.4
+version=0.2.5
 app="Santuri-$version-x86_64.AppImage"
 sha256sum --check "$app.sha256"
 chmod +x "$app"
@@ -53,6 +53,7 @@ Install Rust stable and the platform build dependencies for GPUI. Then use `carg
 | `Ctrl/⌘+W` | Close the active file tab |
 | `Ctrl/⌘+S` | Save now |
 | `Ctrl/⌘+B`, `Ctrl/⌘+I`, `Ctrl/⌘+Z` | Bold, italic, undo |
+| `Shift+Enter` or `Ctrl/⌘+Enter` | Insert a line break within a paragraph or blockquote |
 
 The [release verification guide](docs/release-verification.md) covers the AppImage build and the desktop checklist with clean upstream themes.
 
@@ -85,4 +86,4 @@ See `docs/ADR.md` for the key design decisions and `docs/todo.md` for the full r
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See `LICENSE-APACHE` for the full text.
+Santuri's source code is available under either the [Apache License 2.0](LICENSE-APACHE) or the [GNU General Public License version 3](LICENSE-GPL-3.0), at your option. Third-party components retain their own licenses.

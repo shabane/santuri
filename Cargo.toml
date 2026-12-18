@@ -1,9 +1,9 @@
 [package]
 name = "santuri"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 description = "Minimalist distraction-free Hugo markdown editor"
-license = "Apache-2.0"
+license = "Apache-2.0 OR GPL-3.0-only"
 repository = "https://github.com/shabane/santuri"
 keywords = ["hugo", "markdown", "editor"]
 categories = ["text-processing"]

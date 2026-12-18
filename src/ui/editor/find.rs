@@ -225,8 +225,13 @@ impl Editor {
         let kinds = markdown::line_kinds(&self.lines);
         for (line, source) in self.lines.iter().enumerate() {
             let literal = self.show_markdown || kinds.get(line) != Some(&markdown::LineKind::Text);
-            let display = (!literal)
-                .then(|| markdown::document_line_view(source, false, line + 1 < self.lines.len()));
+            let display = (!literal).then(|| {
+                markdown::document_line_view(
+                    source,
+                    false,
+                    self.hard_break_can_continue(line, &kinds),
+                )
+            });
             let visible = display
                 .as_ref()
                 .map_or(source.as_str(), |view| &view.display);
@@ -325,6 +330,7 @@ impl Editor {
         let mut skipped = 0;
         let mut changed = 0;
         let mut next_lines = BTreeMap::new();
+        let kinds = markdown::line_kinds(&self.lines);
         for hit in selected.iter().rev() {
             if !hit.safe || (hit.line.is_none() && !title_allowed) {
                 skipped += 1;
@@ -335,9 +341,8 @@ impl Editor {
                     .entry(line)
                     .or_insert_with(|| self.lines[line].clone());
                 if source[hit.source.clone()] != replacement {
-                    if let Some(updated) =
-                        replace_visible_at(source, hit, &replacement, line + 1 < self.lines.len())
-                    {
+                    let continues = self.hard_break_can_continue(line, &kinds);
+                    if let Some(updated) = replace_visible_at(source, hit, &replacement, continues) {
                         *source = updated;
                         changed += 1;
                     } else {

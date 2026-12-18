@@ -23,7 +23,11 @@ pub(crate) fn is_rtl_char(ch: char) -> bool {
 }
 
 pub(crate) fn is_rtl_paragraph(text: &str) -> bool {
-    text.chars()
+    first_strong_is_rtl(text.chars())
+}
+
+pub(crate) fn first_strong_is_rtl(mut chars: impl Iterator<Item = char>) -> bool {
+    chars
         .find_map(|ch| match bidi_class(ch) {
             BidiClass::R | BidiClass::AL => Some(true),
             BidiClass::L => Some(false),
