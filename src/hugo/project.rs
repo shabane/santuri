@@ -35,6 +35,7 @@ pub struct ResolvedProject {
     pub content_roots: Vec<ContentRoot>,
     pub base_path: String,
     pub static_dir: PathBuf,
+    pub featured_image_field: Option<String>,
     pub(super) archetype_dir: PathBuf,
     pub(super) generated_dirs: [PathBuf; 2],
 }
@@ -279,12 +280,16 @@ fn project_layout(
     let publish_dir = configured_path(&root, config_string(config, "publishdir"), "public");
     let generated_resources =
         configured_path(&root, config_string(config, "resourcedir"), "resources").join("_gen");
+    let featured_image_field = config_value(config, "params")
+        .and_then(|params| config_string(params, "featuredimagefield"))
+        .map(str::to_owned);
     ResolvedProject {
         root,
         theme,
         content_roots,
         base_path,
         static_dir,
+        featured_image_field,
         archetype_dir,
         generated_dirs: [publish_dir, generated_resources],
     }

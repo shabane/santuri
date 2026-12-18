@@ -165,6 +165,13 @@ impl Frontmatter {
         }
     }
 
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.toml.as_ref().is_some_and(|table| table.contains_key(key))
+            || self.yaml.as_ref().is_some_and(|map| {
+                map.contains_key(serde_yaml::Value::String(key.to_owned()))
+            })
+    }
+
     pub fn get_bool(&self, key: &str) -> Option<bool> {
         match (&self.toml, &self.yaml) {
             (Some(t), _) => t.get(key)?.as_bool(),

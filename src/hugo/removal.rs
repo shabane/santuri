@@ -107,6 +107,7 @@ mod tests {
             theme: String::new(),
             base_path: "/".into(),
             static_dir: root.join("static"),
+            featured_image_field: None,
             archetype_dir: root.join("archetypes"),
             generated_dirs: [root.join("public"), root.join("resources/_gen")],
         };

@@ -4,10 +4,10 @@ Run this checklist on the exact AppImage proposed for release. Record one clean 
 
 ## Build and stage the candidate
 
-1. Set the intended version in `Cargo.toml` and `Cargo.lock`. Confirm the repository URL and the copyright notice at the top of `LICENSE-APACHE` are correct for publication.
+1. Set the intended version in `Cargo.toml` and `Cargo.lock`. Confirm the repository URL and that the package's license declaration matches the root `LICENSE` file.
 2. Push the matching `v`-prefixed tag for the reviewed commit. The **Linux AppImage** workflow starts automatically. Download its artifact containing `Santuri-<version>-x86_64.AppImage` and its `.sha256` file. To rebuild an existing tag, dispatch the workflow with that tag.
 3. Run `sha256sum --check Santuri-<version>-x86_64.AppImage.sha256` after downloading. The integrity check depends on the exact filename, so keep the two files in the same folder. Mark the AppImage executable before launching.
-4. After the checks below pass, attach the same AppImage, checksum, and desktop test results to the release. The packaging workflow stores a workflow artifact with read-only repository permissions.
+4. After the checks below pass, attach the same AppImage, checksum, and desktop test results to the release. Provide access to the AppImage's corresponding source alongside the download. The packaging workflow stores a workflow artifact with read-only repository permissions.
 
 To rebuild locally from the same commit, use an x86_64 Ubuntu 24.04 environment and the same commands as the workflow. The Ubuntu release, Rust compiler, appimagetool and AppImage runtime are pinned. The runner and Ubuntu packages receive updates within that baseline, so record the workflow run or local package versions along with the artifact checksum.
 

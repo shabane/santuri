@@ -261,6 +261,7 @@ impl Render for TopBar {
             sidebar_visible,
             drawer_open,
             viewing_source,
+            has_active_post,
         ) = match self.root.clone() {
             Some(root) => root.read_with(cx, |root, cx| {
                 (
@@ -273,12 +274,14 @@ impl Render for TopBar {
                     root.sidebar_visible(),
                     root.drawer_open(),
                     root.source_view.is_some(),
+                    root.has_active_post(),
                 )
             }),
             None => (
                 "No site".to_string(),
                 String::new(),
                 "—".to_string(),
+                false,
                 false,
                 false,
                 false,
@@ -397,7 +400,7 @@ impl Render for TopBar {
                         )
                     })),
             )
-            .children((!viewing_source).then(|| {
+            .children(has_active_post.then(|| {
                 div()
                     .flex()
                     .flex_row()
@@ -406,6 +409,7 @@ impl Render for TopBar {
                     .child(
                         div()
                             .id("preview-toggle")
+                            .debug_selector(|| "preview-toggle".into())
                             .role(Role::Button)
                             .aria_label(if starting_preview {
                                 "Starting Live Preview"
@@ -427,6 +431,7 @@ impl Render for TopBar {
                     .child(
                         div()
                             .id("settings-toggle")
+                            .debug_selector(|| "settings-toggle".into())
                             .role(Role::Button)
                             .aria_label("Toggle post settings")
                             .aria_expanded(drawer_open)

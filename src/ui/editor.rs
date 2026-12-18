@@ -274,7 +274,7 @@ impl Editor {
             save_write: None,
             save_waiters: Vec::new(),
             last_save_started: None,
-            focus_needed: false,
+            focus_needed: true,
             reveal_after_layout: false,
             show_markdown: false,
             inserter_open: false,
@@ -1617,6 +1617,43 @@ impl Editor {
         self.fm.get_str(key).unwrap_or_default()
     }
 
+    pub(super) fn cover_field_is_editable(&self, key: &str) -> bool {
+        !self.fm.contains_key(key) || self.fm.get_str(key).is_some()
+    }
+
+    pub(crate) fn apply_legacy_cover(
+        &mut self,
+        site: &crate::hugo::ResolvedProject,
+        cx: &mut Context<Self>,
+    ) -> SaveResult {
+        let Some(key) = site.featured_image_field.as_deref() else {
+            return Ok(());
+        };
+        if self.fm.contains_key(key) {
+            return Ok(());
+        }
+        let (Some(cover), Some(post), Some(target)) = (
+            self.fm.get_str("cover"),
+            self.path.as_deref(),
+            self.import_target_for_site(site),
+        ) else {
+            return Ok(());
+        };
+        let Some(path) = super::media::resolve_cover_image(&cover, post, &target) else {
+            return Ok(());
+        };
+        // A previous upload may have saved a scalar `cover` before the
+        // drawer knew which field the theme uses. Keep both values on disk.
+        let reference = target
+            .bundle
+            .as_ref()
+            .and_then(|bundle| path.strip_prefix(bundle).ok())
+            .map_or(cover, |relative| {
+                relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+            });
+        self.set_fm_field(key, &reference, cx)
+    }
+
     pub(super) fn fm_list(&self, key: &str) -> Vec<String> {
         self.fm.get_list(key)
     }
@@ -1780,50 +1817,6 @@ impl Editor {
 
     fn do_toggle_markdown(&mut self, _: &ToggleMarkdown, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_show_markdown(cx);
-    }
-
-    /// Shared asset pipeline (ADR-002): copy `src` next to the post for
-    /// Page Bundles (`index.md`) or into `static/images/` otherwise.
-    /// Returns `(alt-stem, markdown-relative-path)` on success.
-    pub fn copy_image_asset(
-        &mut self,
-        src: std::path::PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Option<(String, String)> {
-        let post_path = self.path.clone()?;
-        let site_root = self.root.clone().and_then(|root| {
-            root.update(cx, |root, _| root.site_ref().map(|s| s.root.clone()))
-        });
-        let stem = src
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "image".to_string());
-        let ext = src
-            .extension()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        let (dest_dir, rel): (std::path::PathBuf, String) =
-            match (post_path.file_name(), site_root) {
-                (Some(name), _) if name == "index.md" => {
-                    let dir = post_path
-                        .parent()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| std::path::PathBuf::from("."));
-                    let unique = unique_file_name(&dir, &stem, &ext);
-                    (dir, unique)
-                }
-                (_, Some(site)) => {
-                    let dir = site.join("static/images");
-                    let _ = std::fs::create_dir_all(&dir);
-                    let unique = unique_file_name(&dir, &stem, &ext);
-                    (dir, format!("/images/{unique}"))
-                }
-                _ => return None,
-            };
-        let file_name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-        std::fs::copy(&src, dest_dir.join(&file_name)).ok()?;
-        Some((stem, rel))
     }
 
     pub(crate) fn media_insertion(&self) -> Option<MediaInsertion> {
@@ -2959,6 +2952,7 @@ impl Render for Editor {
             let has_site = self.root.as_ref().is_some_and(|root| root.read(cx).site_ref().is_some());
             return div()
                 .id("editor-empty")
+                .track_focus(&self.focus)
                 .flex_1()
                 .h_full()
                 .bg(colors.surface)
@@ -3416,30 +3410,6 @@ pub(crate) fn byte_to_utf16(s: &str, byte: usize) -> usize {
         out += ch.len_utf16();
     }
     out
-}
-
-/// De-duplicated file name inside `dir`: `photo.png`, `photo-2.png`, …
-fn unique_file_name(dir: &std::path::Path, stem: &str, ext: &str) -> String {
-    let base = if ext.is_empty() {
-        stem.to_string()
-    } else {
-        format!("{stem}.{ext}")
-    };
-    if !dir.join(&base).exists() {
-        return base;
-    }
-    let mut n = 2;
-    loop {
-        let candidate = if ext.is_empty() {
-            format!("{stem}-{n}")
-        } else {
-            format!("{stem}-{n}.{ext}")
-        };
-        if !dir.join(&candidate).exists() {
-            return candidate;
-        }
-        n += 1;
-    }
 }
 
 // ---------- custom row element (paint + hit-test geometry) ----------

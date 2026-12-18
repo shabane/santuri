@@ -44,6 +44,18 @@ impl ImportInput {
 }
 
 impl ImportTarget {
+    pub(super) fn stage_image(&self, path: PathBuf) -> io::Result<StagedFile> {
+        let file = self.stage(ImportInput::File(path))?;
+        if file.image {
+            Ok(file)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose an image file",
+            ))
+        }
+    }
+
     pub fn stage(&self, input: ImportInput) -> io::Result<StagedFile> {
         let label = input.label();
         let name = label.replace(['/', '\\', '\n', '\r'], "_");
@@ -195,6 +207,25 @@ pub fn resolve_local_image(src: &str, post: &Path, target: &ImportTarget) -> Opt
         post.parent()?.join(decode_url_path(src)?)
     };
     path.is_file().then_some(path)
+}
+
+pub(super) fn resolve_cover_image(src: &str, post: &Path, target: &ImportTarget) -> Option<PathBuf> {
+    let src = src.trim();
+    if src.is_empty() || src.starts_with("//") || src.starts_with('\\') || src.contains(':') {
+        return None;
+    }
+    if !src.starts_with('/') {
+        if let Some(bundle) = &target.bundle {
+            let resource = bundle.join(src);
+            if resource.is_file() {
+                return Some(resource);
+            }
+        }
+        resolve_local_image(src, post, target)
+            .or_else(|| resolve_local_image(&format!("/{src}"), post, target))
+    } else {
+        resolve_local_image(src, post, target)
+    }
 }
 
 fn decode_url_path(path: &str) -> Option<String> {

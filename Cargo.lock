@@ -4790,7 +4790,7 @@ dependencies = [
 
 [[package]]
 name = "santuri"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cosmic-text",
  "csv",

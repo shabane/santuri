@@ -37,7 +37,7 @@
 - [x] IME/compose input: `EntityInputHandler` for `Editor` (title + body line) and `TextField`, marked-text underline, routed through checkpoint/autosave.
 - [x] Error surfacing: dismissible notice banner (`src/ui/notice.rs`); `HugoServer::start` returns `Result` with human messages; save failures reported, never silent.
 - [x] Accessibility: `Role` + `aria_label` on all buttons/toggles/alerts (top bar, sidebar, drawer, toolbar, inserter, notices).
-- [x] Packaging: `Cargo.toml` metadata + `[profile.release]`, README, LICENSE-APACHE, `assets/santuri.desktop`, CI workflow (ubuntu/macos/windows check+test+build). Note: replace `repository` placeholder + LICENSE holder; macOS/Windows need manual GUI smoke tests.
+- [x] Package metadata and release profile in `Cargo.toml`, README, `LICENSE`, `assets/santuri.desktop`, and CI checks, tests, and builds on Ubuntu, macOS, and Windows. macOS and Windows need manual GUI smoke tests.
 - [x] Unit tests: 6 front-matter round-trip tests (`cargo test`), demo-site fixture with stub PaperMod theme verified against real `hugo server` (HTTP 200).
 - [x] Bugfix round (from live screenshot review): toolbar chip no longer stretches (`self_start`); SVG icons get explicit `text_color` (GPUI only paints `Svg` with its own text color); TOML keeps document key order (`preserve_order` feature + regression test); mixed `+++/---` delimiters rejected; `open_file`/`save` failures surface as notices; editor canvas + sidebar tree scroll with pinned `+ New Post`; multi-line wrap-selection reselects the true end position; title placeholder renders muted; drawer fields paste with Ctrl/Cmd+V and shape at MONO_SIZE.
 - [x] Icon parse regression test (`usvg` dev-dep, `ui::icons::tests::all_icons_parse`): 10 tests green total.

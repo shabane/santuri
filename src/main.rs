@@ -414,6 +414,13 @@ impl Root {
         self.drawer_open
     }
 
+    fn has_active_post(&self) -> bool {
+        self.active_tab.is_some()
+            && self.active_tab == self.selected
+            && self.source_view.is_none()
+            && !self.trashing_selected()
+    }
+
     fn status_text(&self, cx: &App) -> String {
         if self.site.is_none() {
             return "No site".to_string();
@@ -534,7 +541,7 @@ impl Root {
             .update(cx, |sidebar, _| sidebar.clear_expanded_folders());
         self.set_files(content);
         self.editor.update(cx, Editor::clear_document);
-        if let Some(path) = preferred.or_else(|| self.files.first().map(|file| file.path.clone())) {
+        if let Some(path) = preferred {
             self.load_document(path, cx);
         }
         self.watch_content(cx);
@@ -547,6 +554,9 @@ impl Root {
     }
 
     fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
+        if !self.has_active_post() {
+            return;
+        }
         self.drawer_open = !self.drawer_open;
         cx.notify();
     }
@@ -606,9 +616,19 @@ impl Root {
             self.add_notice("Wait for the move to Trash to finish.".into(), cx);
             return;
         }
+        if !self.has_active_post() {
+            return;
+        }
         self.cancel_page_preview();
-        if self.site.is_none() {
+        let Some(site) = &self.site else {
             self.add_notice("Open a Hugo project to start Live Preview.".into(), cx);
+            return;
+        };
+        if let Err(error) = self
+            .editor
+            .update(cx, |editor, cx| editor.apply_legacy_cover(site, cx))
+        {
+            self.report_save_error(error, cx);
             return;
         }
         let document = self.editor.read(cx).document_revision().document;
@@ -688,21 +708,17 @@ impl Root {
         let task_token = cancelled.clone();
         self.pending_preview_cleanup
             .retain(|worker| worker.try_recv() == Err(TryRecvError::Empty));
-        // The channel closes when the background worker has finished startup
-        // or reaped its cancelled child, including when its task is dropped.
+        // Keep cleanup pending until the UI owns the server or the startup
+        // result has been dropped and any child reaped.
         let (cleanup, worker) = mpsc::channel();
         self.pending_preview_cleanup.push(worker);
         let task = cx.spawn(async move |this, cx| {
             let worker_token = task_token.clone();
             let startup = cx.background_executor().spawn(async move {
-                let _cleanup = cleanup;
                 let result = HugoServer::start(&site_root, &worker_token);
-                if worker_token.load(Ordering::Relaxed) {
-                    return Err("Hugo Live Preview startup was cancelled.".into());
-                }
-                result
+                (result, cleanup)
             });
-            let result = startup.await;
+            let (result, cleanup) = startup.await;
             let ready = this.update(cx, |root, cx| {
                 if task_token.load(Ordering::Relaxed) {
                     return false;
@@ -725,6 +741,7 @@ impl Root {
                     }
                 }
             });
+            drop(cleanup);
             if !matches!(ready, Ok(true)) {
                 return;
             }
@@ -1566,7 +1583,7 @@ impl Render for Root {
                             .child("Moving to Trash…")
                     })),
             )
-            .children((self.drawer_open && !moving_open_post && !viewing_source).then(|| self.drawer.clone()))
+            .children((self.drawer_open && self.has_active_post()).then(|| self.drawer.clone()))
             .children(self.render_quick_picker(cx, colors))
     }
 }
@@ -1904,6 +1921,8 @@ mod tests {
         view.simulate_keystrokes("ctrl-w");
         view.run_until_parked();
         assert!(view.debug_bounds("file-tabs").is_none());
+        assert!(view.debug_bounds("preview-toggle").is_none());
+        assert!(view.debug_bounds("settings-toggle").is_none());
         assert_eq!(OpenDoc::load(&fixture.first).unwrap().body, "Final First post");
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
@@ -1971,6 +1990,7 @@ mod tests {
         let current = PostFixture::new("choose-project-current");
         let next = PostFixture::new("choose-project-next");
         let window = current.open(cx);
+        cx.update(bind_shortcuts);
         let mut view = VisualTestContext::from_window(window.into(), cx);
         type_pending_edit(&mut view);
 
@@ -1988,13 +2008,28 @@ mod tests {
             let root = window.root::<Root>().flatten().unwrap();
             let root = root.read(cx);
             assert_eq!(root.site_ref().unwrap().root, next.dir);
-            assert_eq!(root.selected.as_ref(), Some(&next.first));
+            assert!(root.selected.is_none());
+            assert!(root.tabs.is_empty());
             assert_eq!(root.files.len(), 2);
         });
         assert_eq!(
             OpenDoc::load(&current.first).unwrap().body,
             "Pending First post"
         );
+        assert!(view.debug_bounds("file-tabs").is_none());
+        assert!(view.debug_bounds("preview-toggle").is_none());
+        assert!(view.debug_bounds("settings-toggle").is_none());
+        view.simulate_keystrokes("ctrl-p");
+        assert!(view.debug_bounds("quick-open-overlay").is_some());
+        view.simulate_input("second.md");
+        view.simulate_keystrokes("enter");
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&next.second));
+        });
+        view.run_until_parked();
+        assert!(view.debug_bounds("preview-toggle").is_some());
+        assert!(view.debug_bounds("settings-toggle").is_some());
     }
 
     #[gpui::test]
@@ -2175,7 +2210,7 @@ mod tests {
         let mut view = VisualTestContext::from_window(window.into(), cx);
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
-            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+            root.update(cx, |root, cx| root.open_project(&fixture.first, cx));
         });
         view.run_until_parked();
 
@@ -2221,7 +2256,7 @@ mod tests {
         let mut view = VisualTestContext::from_window(window.into(), cx);
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
-            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+            root.update(cx, |root, cx| root.open_project(&fixture.first, cx));
         });
         view.run_until_parked();
 
@@ -2264,7 +2299,7 @@ mod tests {
         let mut view = VisualTestContext::from_window(window.into(), cx);
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
-            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+            root.update(cx, |root, cx| root.open_project(&fixture.first, cx));
         });
         view.run_until_parked();
 
@@ -2278,6 +2313,8 @@ mod tests {
         view.run_until_parked();
         assert!(view.debug_bounds("source-view").is_some());
         assert!(view.debug_bounds("source-line-122").is_some());
+        assert!(view.debug_bounds("preview-toggle").is_none());
+        assert!(view.debug_bounds("settings-toggle").is_none());
         let first = view.debug_bounds("file-tab:first.md").unwrap();
         let source = view.debug_bounds("file-tab:custom.toml").unwrap();
         view.simulate_click(first.center(), gpui::Modifiers::none());
@@ -2290,11 +2327,89 @@ mod tests {
         view.run_until_parked();
         assert!(view.debug_bounds("source-view").is_none());
         assert!(view.debug_bounds("file-tab:custom.toml").is_none());
+        assert!(view.debug_bounds("preview-toggle").is_some());
+        assert!(view.debug_bounds("settings-toggle").is_some());
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             assert_eq!(root.read(cx).selected.as_ref(), Some(&fixture.first));
             assert_eq!(root.read(cx).active_tab.as_ref(), Some(&fixture.first));
         });
+    }
+
+    #[gpui::test]
+    fn post_settings_previews_the_existing_and_replaced_cover(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("drawer-cover-preview");
+        fs::write(
+            fixture.dir.join("hugo.toml"),
+            "baseURL = 'https://example.test/blog/'\nstaticDir = 'site-static'\n[params]\nfeaturedImageField = 'image'\n",
+        )
+        .unwrap();
+        fs::write(&fixture.first, "---\nimage: images/old.png\n---\nFirst post").unwrap();
+        let images = fixture.dir.join("site-static/images");
+        fs::create_dir_all(&images).unwrap();
+        let image = image::RgbaImage::from_pixel(16, 9, image::Rgba([31, 129, 193, 255]));
+        image.save(images.join("old.png")).unwrap();
+        let replacement = fixture.dir.join("new cover.png");
+        image.save(&replacement).unwrap();
+        let bundle = fixture.dir.join("content/posts/bundle");
+        fs::create_dir(&bundle).unwrap();
+        let bundle_post = bundle.join("index.md");
+        fs::write(&bundle_post, "Bundled post").unwrap();
+
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&fixture.first, cx));
+        });
+        view.run_until_parked();
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, Root::toggle_drawer);
+        });
+        view.run_until_parked();
+        let preview = view.debug_bounds("drawer-cover-preview").expect("existing cover");
+        assert!(preview.size.height > px(0.0));
+
+        let picker = view.debug_bounds("drawer-cover-pick").unwrap();
+        view.simulate_click(picker.center(), gpui::Modifiers::none());
+        cx.simulate_path_prompt_response(|_| Some(vec![replacement.clone()]));
+        view.run_until_parked();
+        assert!(view.debug_bounds("drawer-cover-preview").is_some());
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                assert_eq!(
+                    root.editor.read(cx).fm_str("image"),
+                    "/blog/images/new%20cover.png"
+                );
+                root.open_file(fixture.second.clone(), window, cx);
+            });
+        });
+        view.run_until_parked();
+        assert!(view.debug_bounds("drawer-cover-preview").is_none());
+        let saved = OpenDoc::load(&fixture.first).unwrap();
+        assert_eq!(saved.fm.get_str("image").unwrap(), "/blog/images/new%20cover.png");
+        assert!(saved.fm.get_str("cover").is_none());
+        assert!(images.join("new cover.png").is_file());
+
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_file(bundle_post.clone(), window, cx));
+        });
+        view.run_until_parked();
+        let picker = view.debug_bounds("drawer-cover-pick").unwrap();
+        view.simulate_click(picker.center(), gpui::Modifiers::none());
+        cx.simulate_path_prompt_response(|_| Some(vec![replacement.clone()]));
+        view.run_until_parked();
+        assert!(view.debug_bounds("drawer-cover-preview").is_some());
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.save_pending(cx).unwrap());
+        });
+        let saved = OpenDoc::load(&bundle_post).unwrap();
+        assert_eq!(saved.fm.get_str("image").unwrap(), "new cover.png");
+        assert!(bundle.join("new cover.png").is_file());
     }
 
     #[gpui::test]
@@ -2335,7 +2450,7 @@ mod tests {
         let mut view = VisualTestContext::from_window(window.into(), cx);
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
-            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+            root.update(cx, |root, cx| root.open_project(&fixture.first, cx));
         });
         view.run_until_parked();
 
@@ -2595,7 +2710,7 @@ mod tests {
             let root = window.root::<Root>().flatten().unwrap();
             root.update(cx, |root, cx| {
                 root.preview_launches = Some(Vec::new());
-                root.open_project(&fixture.dir, cx);
+                root.open_project(&fixture.first, cx);
             });
         });
         wait_for_hugo_ui(&mut view, "the preview project to open", |root| {
@@ -2714,6 +2829,88 @@ mod tests {
             assert_eq!(root.preview_launches.as_ref().unwrap().len(), 4);
             assert_eq!(root.preview_launches.as_ref().unwrap().last(), Some(&home));
         });
+        assert!(view.simulate_close());
+        assert!(std::net::TcpStream::connect(authority).is_err());
+    }
+
+    #[gpui::test]
+    fn hugo_integration_preview_uses_a_legacy_cover_in_the_configured_field(cx: &mut TestAppContext) {
+        if !require_hugo() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let _server_lock = hugo::server::HUGO_INTEGRATION_SERVER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let fixture = PostFixture::new("legacy-cover-preview");
+        fs::write(
+            fixture.dir.join("hugo.toml"),
+            "[params]\nfeaturedImageField = 'image'\n",
+        )
+        .unwrap();
+        let bundle = fixture.dir.join("content/posts/legacy");
+        fs::create_dir(&bundle).unwrap();
+        let path = bundle.join("index.md");
+        fs::write(
+            &path,
+            "+++\ntitle = 'Legacy'\ndraft = false\ncover = 'old%20cover.png'\n+++\nOriginal body\n",
+        )
+        .unwrap();
+        image::RgbaImage::from_pixel(16, 9, image::Rgba([31, 129, 193, 255]))
+            .save(bundle.join("old cover.png"))
+            .unwrap();
+        fs::create_dir_all(fixture.dir.join("layouts/_default")).unwrap();
+        fs::write(
+            fixture.dir.join("layouts/_default/single.html"),
+            r#"{{ with .Resources.GetMatch .Params.image }}<img src="{{ .RelPermalink }}">{{ else }}no cover{{ end }}"#,
+        )
+        .unwrap();
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.preview_launches = Some(Vec::new());
+                root.open_project(&path, cx);
+            });
+        });
+        wait_for_hugo_ui(&mut view, "the post with the legacy cover to open", |root| {
+            root.selected.as_ref() == Some(&path)
+        });
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, Root::toggle_preview);
+        });
+        wait_for_hugo_ui(&mut view, "the legacy cover preview to open", |root| {
+            root.preview_error.is_some() || !root.preview_launches.as_ref().unwrap().is_empty()
+        });
+        let launched = view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let root = root.read(cx);
+            assert!(root.preview_error.is_none(), "{:?}", root.preview_error);
+            root.preview_launches.as_ref().unwrap()[0].clone()
+        });
+        let url = url::Url::parse(&launched).unwrap();
+        let mut connection =
+            std::net::TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).unwrap();
+        connection.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        use std::io::{Read, Write};
+        write!(
+            connection,
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            url.path(),
+            url.host_str().unwrap(),
+        )
+        .unwrap();
+        let mut response = String::new();
+        connection.read_to_string(&mut response).unwrap();
+        assert!(response.contains("<img src=\"/posts/legacy/old%20cover.png\">"), "{response}");
+        let saved = OpenDoc::load(&path).unwrap();
+        assert_eq!(saved.fm.get_str("image").as_deref(), Some("old cover.png"));
+        assert_eq!(saved.fm.get_str("cover").as_deref(), Some("old%20cover.png"));
+        assert_eq!(saved.fm.get_bool("draft"), Some(false));
+        assert_eq!(saved.body, "Original body\n");
+        assert!(view.simulate_close());
     }
 
     #[gpui::test]

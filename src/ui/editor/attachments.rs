@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use super::{Editor, Field, OpKind, Pos, RowKey};
+use crate::hugo::ResolvedProject;
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
 use crate::ui::{
@@ -22,9 +23,13 @@ pub(super) struct ImagePrompt {
 }
 
 impl Editor {
-    pub(super) fn import_target(&self, cx: &gpui::App) -> Option<ImportTarget> {
+    pub(in crate::ui) fn import_target(&self, cx: &gpui::App) -> Option<ImportTarget> {
+        let site = self.root.as_ref()?.read(cx).site_ref()?;
+        self.import_target_for_site(site)
+    }
+
+    pub(super) fn import_target_for_site(&self, site: &ResolvedProject) -> Option<ImportTarget> {
         let post = self.path.as_deref()?;
-        let root = self.root.as_ref()?.read(cx).site_ref()?;
         let name = post.file_name()?.to_str()?;
         let is_bundle = name == "index.md"
             || name
@@ -35,8 +40,8 @@ impl Editor {
             bundle: is_bundle
                 .then(|| post.parent().map(PathBuf::from))
                 .flatten(),
-            static_dir: root.static_dir.clone(),
-            base_path: root.base_path.clone(),
+            static_dir: site.static_dir.clone(),
+            base_path: site.base_path.clone(),
         })
     }
 

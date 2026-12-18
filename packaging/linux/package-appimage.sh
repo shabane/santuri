@@ -61,7 +61,7 @@ ln -s santuri.svg "$appdir/.DirIcon"
 
 notices=$appdir/usr/share/licenses/santuri
 mkdir -p "$notices" "$appdir/usr/share/fonts/santuri"
-install -m644 "$repo/LICENSE-APACHE" "$repo/LICENSE-GPL-3.0" "$repo"/assets/fonts/*-OFL.txt "$notices/"
+install -m644 "$repo/LICENSE" "$repo"/assets/fonts/*-OFL.txt "$notices/"
 install -m644 "$repo"/assets/fonts/*.ttf "$appdir/usr/share/fonts/santuri/"
 
 # Bundle the X11 keyboard extension libraries. Use the host's core XCB,

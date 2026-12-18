@@ -3,14 +3,15 @@
 mod taxonomy;
 
 use gpui::{
-    ClickEvent, Context, Div, Entity, Focusable, IntoElement, PathPromptOptions, Role, Window, div,
-    prelude::*, px,
+    App, ClickEvent, Context, Div, Entity, Focusable, IntoElement, ObjectFit, PathPromptOptions,
+    Role, Window, div, img, prelude::*, px,
 };
 
 use crate::theme::r#type::TextTokens;
 use crate::theme::{color::Palette, pt, radius};
 use crate::ui::editor::{Editor, HeaderRevision};
 use crate::ui::icons;
+use crate::ui::media::resolve_cover_image;
 use crate::ui::text_field::TextField;
 use crate::{Root, SaveDoc};
 use taxonomy::{Taxonomy, TaxonomyField};
@@ -23,7 +24,6 @@ pub struct SettingsDrawer {
     raw_revision: Option<HeaderRevision>,
     raw_error: Option<String>,
     form_error: Option<String>,
-    cover: Option<Entity<TextField>>,
     slug: Option<Entity<TextField>>,
     desc: Option<Entity<TextField>>,
     tags: Option<Entity<TaxonomyField>>,
@@ -41,7 +41,6 @@ impl SettingsDrawer {
             raw_revision: None,
             raw_error: None,
             form_error: None,
-            cover: None,
             slug: None,
             desc: None,
             tags: None,
@@ -91,7 +90,6 @@ impl SettingsDrawer {
             });
             field
         };
-        self.cover = Some(make("drawer-cover", "cover.jpg", "cover"));
         self.slug = Some(make("drawer-slug", "post-url-slug", "slug"));
         self.desc = Some(make(
             "drawer-desc",
@@ -112,21 +110,16 @@ impl SettingsDrawer {
                 ed.doc_path()?;
                 Some((
                     ed.header_revision(),
-                    ed.fm_str("cover"),
                     ed.fm_str("slug"),
                     ed.fm_str("description"),
                 ))
             })
         });
-        if let Some((revision, cover, slug, desc)) = doc
+        if let Some((revision, slug, desc)) = doc
             && Some(revision) != self.loaded
         {
             self.loaded = Some(revision);
-            for (field, text) in [
-                (&self.cover, cover),
-                (&self.slug, slug),
-                (&self.desc, desc),
-            ] {
+            for (field, text) in [(&self.slug, slug), (&self.desc, desc)] {
                 if let Some(f) = field {
                     f.update(cx, |f, _| f.set_text(&text));
                 }
@@ -285,31 +278,169 @@ impl SettingsDrawer {
         }
     }
 
+    fn cover_key<'a>(&'a self, editor: &Editor, cx: &'a App) -> &'a str {
+        self.root
+            .as_ref()
+            .and_then(|root| root.read(cx).site_ref())
+            .and_then(|site| site.featured_image_field.as_deref())
+            .unwrap_or_else(|| {
+                if editor.fm_str("cover").is_empty() && !editor.fm_str("image").is_empty() {
+                    "image"
+                } else {
+                    "cover"
+                }
+            })
+    }
+
     fn pick_cover(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor_clone() else {
+            return;
+        };
+        let doc = editor.read(cx);
+        let Some(target) = doc.import_target(cx) else {
+            return;
+        };
+        let key = self.cover_key(doc, cx).to_owned();
+        if !doc.cover_field_is_editable(&key) {
+            self.form_result(
+                Err(format!("Use Edit Front Matter to change the structured {key} field.")),
+                cx,
+            );
+            return;
+        }
+        let header = doc.header_revision();
+        let is_bundle = target.bundle.is_some();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
         });
-        let editor = self.editor_clone();
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = rx.await
                 && let Some(picked) = paths.pop()
             {
-                let rel = editor
-                    .clone()
-                    .and_then(|ed| ed.update(cx, |ed, cx| ed.copy_image_asset(picked, cx)))
-                    .map(|(_, rel)| rel);
-                if let (Some(rel), Some(editor)) = (rel, editor) {
-                    let result =
-                        editor.update(cx, |editor, cx| editor.set_fm_field("cover", &rel, cx));
-                    let _ = this.update(cx, |drawer, cx| drawer.form_result(result, cx));
-                }
+                let staged = executor.spawn(async move { target.stage_image(picked) }).await;
+                let result = editor.update(cx, |editor, cx| {
+                    if editor.header_revision() != header {
+                        return Err("The post or its front matter changed while choosing a cover image.".into());
+                    }
+                    let imported = staged
+                        .and_then(|file| file.install())
+                        .map_err(|error| format!("Could not import the cover image. {error}"))?;
+                    // Hugo matches Page Bundle resources by filename before generating a URL.
+                    let value = if is_bundle {
+                        imported.path.file_name().unwrap_or_default().to_string_lossy()
+                    } else {
+                        imported.url.as_str().into()
+                    };
+                    if let Err(error) = editor.set_fm_field(&key, &value, cx) {
+                        let _ = std::fs::remove_file(imported.path);
+                        return Err(error);
+                    }
+                    Ok(())
+                });
+                let _ = this.update(cx, |drawer, cx| drawer.form_result(result, cx));
             }
             Ok::<(), std::convert::Infallible>(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn cover_section(&self, live: bool, cx: &mut Context<Self>, colors: Palette) -> Div {
+        let (cover_text, cover_preview) = self.editor.as_ref().map_or_else(
+            || (String::new(), None),
+            |editor| {
+                let editor = editor.read(cx);
+                let cover = [self.cover_key(editor, cx), "cover", "image"]
+                    .into_iter()
+                    .map(|key| editor.fm_str(key))
+                    .find(|value| !value.trim().is_empty())
+                    .unwrap_or_default();
+                let preview = editor.doc_path().and_then(|post| {
+                    resolve_cover_image(&cover, &post, &editor.import_target(cx)?)
+                });
+                (cover, preview)
+            },
+        );
+        let has_cover = !cover_text.is_empty();
+        let action = if has_cover { "Change cover image" } else { "Upload cover image" };
+        let preview = if let Some(path) = cover_preview {
+            div()
+                .id("drawer-cover-preview")
+                .debug_selector(|| "drawer-cover-preview".into())
+                .w_full()
+                .aspect_ratio(16.0 / 9.0)
+                .rounded(px(radius::SM))
+                .overflow_hidden()
+                .child(
+                    img(path)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(move || {
+                            Self::label("Cover preview unavailable", colors).into_any_element()
+                        }),
+                )
+                .into_any_element()
+        } else {
+            icons::image(colors.on_variant).size(px(24.0)).into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(pt::XS))
+            .child(Self::label(
+                if live {
+                    "Cover Image"
+                } else {
+                    "Featured Image"
+                },
+                colors,
+            ))
+            .child(
+                div()
+                    .id("drawer-cover-pick")
+                    .debug_selector(|| "drawer-cover-pick".into())
+                    .role(Role::Button)
+                    .aria_label(action)
+                    .w_full()
+                    .rounded(px(radius::DEFAULT))
+                    .border_1()
+                    .border_color(colors.outline)
+                    .border_dashed()
+                    .bg(colors.surface)
+                    .px(px(pt::MD))
+                    .py(px(if live { pt::MD } else { pt::LG }))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(pt::XS))
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(colors.on_variant))
+                    .on_click(cx.listener(Self::pick_cover))
+                    .child(preview)
+                    .child(
+                        div()
+                            .label_lg()
+                            .text_color(colors.on_surface)
+                            .child(action),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .truncate()
+                            .label_sm()
+                            .text_color(colors.on_variant)
+                            .child(if has_cover {
+                                cover_text
+                            } else {
+                                "16:9 recommended · PNG, JPG, WebP".into()
+                            }),
+                    ),
+            )
     }
 
     fn label(text: &str, colors: Palette) -> Div {
@@ -352,62 +483,11 @@ impl Render for SettingsDrawer {
                 ),
             };
 
-        // Cover upload box (Stitch: dashed border, ▦-ish glyph + hints).
-        let cover_text = self
-            .cover
-            .clone()
-            .map(|f| f.read_with(cx, |f, _| f.text().to_string()))
-            .unwrap_or_default();
-        let mut rows = div().flex().flex_col().gap(px(pt::LG)).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(pt::XS))
-                .child(Self::label(
-                    if live {
-                        "Cover Image"
-                    } else {
-                        "Featured Image"
-                    },
-                    colors,
-                ))
-                .child(
-                    div()
-                        .id("drawer-cover-pick")
-                        .role(Role::Button)
-                        .aria_label("Upload cover image")
-                        .w_full()
-                        .rounded(px(radius::DEFAULT))
-                        .border_1()
-                        .border_color(colors.outline)
-                        .border_dashed()
-                        .bg(colors.surface)
-                        .px(px(pt::MD))
-                        .py(px(if live { pt::MD } else { pt::LG }))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(pt::XS))
-                        .cursor_pointer()
-                        .hover(|style| style.border_color(colors.on_variant))
-                        .on_click(cx.listener(Self::pick_cover))
-                        .child(icons::image(colors.on_variant).w(px(24.0)).h(px(24.0)))
-                        .child(div().label_lg().text_color(colors.on_surface).child(
-                            if cover_text.is_empty() {
-                                "Upload cover image".to_string()
-                            } else {
-                                cover_text
-                            },
-                        ))
-                        .child(
-                            div()
-                                .label_sm()
-                                .text_color(colors.on_variant)
-                                .child("16:9 recommended · PNG, JPG, WebP"),
-                        ),
-                ),
-        );
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(pt::LG))
+            .child(self.cover_section(live, cx, colors));
 
         // Slug and meta description fields.
         let slug_hint = self

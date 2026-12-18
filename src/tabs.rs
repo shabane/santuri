@@ -150,8 +150,7 @@ impl Root {
     pub(crate) fn focus_active_file(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = &self.source_view {
             window.focus(&view.focus_handle(cx), cx);
-        } else if self.active_tab.is_some() && self.selected.is_some() && !self.trashing_selected()
-        {
+        } else if !self.trashing_selected() {
             window.focus(&self.editor.focus_handle(cx), cx);
         } else {
             window.blur(cx);
