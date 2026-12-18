@@ -1,6 +1,6 @@
 [package]
 name = "santuri"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Minimalist distraction-free Hugo markdown editor"
 license = "Apache-2.0"
