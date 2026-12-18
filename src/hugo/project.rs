@@ -36,6 +36,7 @@ pub struct ResolvedProject {
     pub base_path: String,
     pub static_dir: PathBuf,
     pub(super) archetype_dir: PathBuf,
+    pub(super) generated_dirs: [PathBuf; 2],
 }
 
 impl ResolvedProject {
@@ -275,6 +276,9 @@ fn project_layout(
         "static",
     );
     let archetype_dir = configured_path(&root, config_string(config, "archetypedir"), "archetypes");
+    let publish_dir = configured_path(&root, config_string(config, "publishdir"), "public");
+    let generated_resources =
+        configured_path(&root, config_string(config, "resourcedir"), "resources").join("_gen");
     ResolvedProject {
         root,
         theme,
@@ -282,6 +286,7 @@ fn project_layout(
         base_path,
         static_dir,
         archetype_dir,
+        generated_dirs: [publish_dir, generated_resources],
     }
 }
 

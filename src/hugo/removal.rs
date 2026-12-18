@@ -108,6 +108,7 @@ mod tests {
             base_path: "/".into(),
             static_dir: root.join("static"),
             archetype_dir: root.join("archetypes"),
+            generated_dirs: [root.join("public"), root.join("resources/_gen")],
         };
         assert_eq!(
             site.trash_path(&content, Path::new("posts/one.md"), ContentEntryKind::File),

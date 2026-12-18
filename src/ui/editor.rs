@@ -159,6 +159,17 @@ pub(crate) struct MediaInsertion {
     position: Pos,
 }
 
+pub(crate) struct EditorTabState {
+    disk: DiskSnapshot,
+    title_cursor: usize,
+    cursor: Pos,
+    anchor: Option<Pos>,
+    field: Field,
+    scroll_offset: Point<Pixels>,
+    history: Vec<Snap>,
+    h_idx: usize,
+}
+
 pub struct Editor {
     root: Option<Entity<Root>>,
     focus: FocusHandle,
@@ -194,6 +205,7 @@ pub struct Editor {
     save_waiters: Vec<(u64, oneshot::Sender<SaveResult>)>,
     last_save_started: Option<Instant>,
     focus_needed: bool,
+    reveal_after_layout: bool,
     /// Show raw markdown markers instead of hiding them.
     show_markdown: bool,
     /// Expanded (`×/img/code/…`) vs collapsed (`+`) block inserter (Phase 4).
@@ -263,6 +275,7 @@ impl Editor {
             save_waiters: Vec::new(),
             last_save_started: None,
             focus_needed: false,
+            reveal_after_layout: false,
             show_markdown: false,
             inserter_open: false,
             link_prompt: None,
@@ -287,6 +300,9 @@ impl Editor {
 
     /// Load a document (called by `Root::open_file`).
     pub fn open(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
+        if self.path.as_ref() != Some(&doc.path) {
+            self.scroll.set_offset(Point::default());
+        }
         self.link_prompt = None;
         self.find_bar = None;
         self.image_prompt = None;
@@ -334,6 +350,7 @@ impl Editor {
         self.save_waiters.clear();
         self.last_save_started = None;
         self.focus_needed = true;
+        self.reveal_after_layout = false;
         self.history.clear();
         self.h_idx = 0;
         self.last_op = None;
@@ -353,6 +370,44 @@ impl Editor {
         empty.show_markdown = self.show_markdown;
         *self = empty;
         cx.notify();
+    }
+
+    pub(crate) fn take_tab_state(&mut self) -> EditorTabState {
+        EditorTabState {
+            disk: self.disk.clone(),
+            title_cursor: self.title_cursor,
+            cursor: self.cursor,
+            anchor: self.anchor,
+            field: self.field,
+            scroll_offset: self.scroll.offset(),
+            history: std::mem::take(&mut self.history),
+            h_idx: self.h_idx,
+        }
+    }
+
+    pub(crate) fn restore_tab_state(&mut self, state: EditorTabState) {
+        // A tab may have changed on disk while inactive. Its old byte
+        // offsets and undo snapshots only apply to the saved version.
+        if self.disk != state.disk {
+            return;
+        }
+        let title_len = self.title.chars().count();
+        let lines = &self.lines;
+        let clamp_body = |(line, col): Pos| {
+            let line = line.min(lines.len() - 1);
+            (line, col.min(lines[line].chars().count()))
+        };
+        self.title_cursor = state.title_cursor.min(title_len);
+        self.cursor = clamp_body(state.cursor);
+        self.desired_col = self.cursor.1;
+        self.anchor = state.anchor.map(|pos| match state.field {
+            Field::Title => (0, pos.1.min(title_len)),
+            Field::Body => clamp_body(pos),
+        });
+        self.field = state.field;
+        self.scroll.set_offset(state.scroll_offset);
+        self.history = state.history;
+        self.h_idx = state.h_idx;
     }
 
     fn snap(&self) -> Snap {
@@ -2847,6 +2902,12 @@ impl Render for Editor {
         if self.focus_needed {
             window.focus(&self.focus, cx);
             self.focus_needed = false;
+        }
+        if std::mem::take(&mut self.reveal_after_layout) {
+            cx.on_next_frame(window, |editor, _, cx| {
+                editor.reveal_caret();
+                cx.notify();
+            });
         }
 
         if self.path.is_none() {

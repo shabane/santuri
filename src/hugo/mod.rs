@@ -8,6 +8,7 @@ pub mod document;
 pub mod frontmatter;
 pub mod project;
 mod removal;
+pub(crate) mod search;
 pub mod server;
 
 #[allow(unused_imports)]

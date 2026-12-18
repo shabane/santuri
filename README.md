@@ -33,10 +33,12 @@ Install Rust stable and the platform build dependencies for GPUI. Then use `carg
 ## Writing and preview
 
 - Santuri reads Hugo's effective development configuration, shows separate language roots, and creates standalone Markdown drafts or Hugo Page Bundles.
+- Open several posts or source files in tabs from the content tree or project search. Switching tabs saves pending post edits and keeps each post's editing position and undo history.
 - Auto-save starts after 200 ms without edits or after 750 ms of continuous pending edits. The **Saved** indicator reflects the latest version on disk. If another program edits the same file, Santuri keeps your changes available and offers **Save a Copy** and **Reload from Disk**.
-- The editor supports mixed Persian and English, formatting, an outline, a live word count, Find and Replace, and project-wide search. Import images as linked previews and files as Markdown attachments. Santuri copies them to the Page Bundle or site static folder.
+- The editor supports mixed Persian and English, formatting, an outline, Find and Replace in the open post, and search by file or folder name in the content tree. Import images as linked previews and files as Markdown attachments. Santuri copies them to the Page Bundle or site static folder.
 - **Post Settings** includes separate **Tags** and **Categories** fields, the **Draft** switch, and **Edit Front Matter** for YAML or TOML. Body edits preserve the existing front matter.
 - Live Preview saves the current post, resolves its local Hugo URL, and opens it in your browser. The preview server stops when you switch projects or close Santuri.
+- Project search includes file and folder names, paths, and UTF-8 text up to 4 MiB per file, including the open post's unsaved edits. It covers Hugo configuration, templates, data, and assets. Generated Hugo output, Git internals, and `node_modules` are skipped. A body match opens the post at the matching line. Other text files open in a read-only source view and binary files open with the system's default app.
 
 | Shortcut | Action |
 | --- | --- |
@@ -45,7 +47,10 @@ Install Rust stable and the platform build dependencies for GPUI. Then use `carg
 | `Ctrl/⌘+Shift+O` | Focus the outline. Use the arrow keys to select a heading and `Enter` to jump. |
 | `Ctrl/⌘+F` | Find in the open post |
 | `Ctrl+H` (Linux and Windows), `⌘+Option+F` (macOS) | Replace in the open post |
-| `Ctrl/⌘+Shift+F` | Search across the project |
+| `Ctrl/⌘+Shift+F` | Find content files and folders by name or path |
+| `Ctrl/⌘+K` | Search names, paths, and text across the Hugo project |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | Switch to the next or previous open file |
+| `Ctrl/⌘+W` | Close the active file tab |
 | `Ctrl/⌘+S` | Save now |
 | `Ctrl/⌘+B`, `Ctrl/⌘+I`, `Ctrl/⌘+Z` | Bold, italic, undo |
 

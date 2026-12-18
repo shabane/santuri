@@ -101,6 +101,34 @@ fn replace_visible_at(line: &str, hit: &Hit, replacement: &str, has_next: bool) 
 }
 
 impl Editor {
+    pub(crate) fn select_project_match(
+        &mut self,
+        line: usize,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let closest = self.lines.iter().enumerate()
+            .filter_map(|(index, text)| {
+                literal_matches(text, query, false).into_iter().next()
+                    .map(|range| (index, range))
+            })
+            .min_by_key(|(index, _)| index.abs_diff(line));
+        self.field = Field::Body;
+        self.caret_affinity = None;
+        if let Some((line, range)) = closest {
+            let text = &self.lines[line];
+            let start = text[..range.start].chars().count();
+            let end = text[..range.end].chars().count();
+            self.anchor = Some((line, start));
+            self.set_position((line, end));
+        } else {
+            self.anchor = None;
+            self.set_position((line.min(self.lines.len().saturating_sub(1)), 0));
+        }
+        self.reveal_after_layout = true;
+        cx.notify();
+    }
+
     pub(super) fn find_action(
         &mut self,
         _: &FindInPost,
@@ -119,10 +147,16 @@ impl Editor {
         self.show_find(true, window, cx);
     }
 
-    fn show_find(&mut self, replace_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_find(
+        &mut self,
+        replace_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.path.is_none() {
             return;
         }
+        self.focus_needed = false;
         if let Some(find) = &mut self.find_bar {
             find.replace_mode = replace_mode;
             window.focus(&find.query.focus_handle(cx), cx);
@@ -356,6 +390,18 @@ impl Editor {
         match event.keystroke.key.as_str() {
             "escape" => self.close_find(window, cx),
             "enter" => self.move_find(event.keystroke.modifiers.shift, cx),
+            "tab" => {
+                let Some(find) = self.find_bar.as_ref().filter(|find| find.replace_mode) else {
+                    return;
+                };
+                let query = find.query.focus_handle(cx);
+                let replacement = find.replacement.focus_handle(cx);
+                if query.is_focused(window) {
+                    window.focus(&replacement, cx);
+                } else {
+                    window.focus(&query, cx);
+                }
+            }
             _ => return,
         }
         window.prevent_default();
@@ -388,6 +434,7 @@ impl Editor {
         };
         let mut bar = div()
             .id("post-find-bar")
+            .debug_selector(|| "post-find-bar".into())
             .on_key_down(cx.listener(Self::find_key))
             .flex()
             .flex_col()
@@ -425,6 +472,16 @@ impl Editor {
                                 ed.select_find_hit(0, cx);
                             })),
                     )
+                    .children((!find.replace_mode).then(|| {
+                        button("find-show-replace", "Replace…")
+                            .debug_selector(|| "find-show-replace".into())
+                            .on_click(cx.listener(|ed, _, window, cx| {
+                                ed.show_find(true, window, cx);
+                                if let Some(find) = &ed.find_bar {
+                                    window.focus(&find.replacement.focus_handle(cx), cx);
+                                }
+                            }))
+                    }))
                     .child(
                         button("find-close", "×")
                             .aria_label("Close find")
@@ -444,6 +501,7 @@ impl Editor {
                     )
                     .child(
                         button("find-replace-all", "Replace All")
+                            .debug_selector(|| "find-replace-all".into())
                             .on_click(cx.listener(|ed, _, _, cx| ed.apply_find_replace(true, cx))),
                     ),
             );

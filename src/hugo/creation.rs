@@ -252,6 +252,7 @@ mod tests {
             base_path: "/".into(),
             static_dir: root.join("static"),
             archetype_dir: archetypes.clone(),
+            generated_dirs: [root.join("public"), root.join("resources/_gen")],
         };
         let create = |name, kind| {
             project.create_entry_with(&content, Path::new(""), name, kind, |_, _| Ok(None))

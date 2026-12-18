@@ -260,6 +260,7 @@ impl Render for TopBar {
             starting_preview,
             sidebar_visible,
             drawer_open,
+            viewing_source,
         ) = match self.root.clone() {
             Some(root) => root.read_with(cx, |root, cx| {
                 (
@@ -271,12 +272,14 @@ impl Render for TopBar {
                     root.preview_starting(),
                     root.sidebar_visible(),
                     root.drawer_open(),
+                    root.source_view.is_some(),
                 )
             }),
             None => (
                 "No site".to_string(),
                 String::new(),
                 "—".to_string(),
+                false,
                 false,
                 false,
                 false,
@@ -384,15 +387,17 @@ impl Render for TopBar {
                                 .child(div().label_sm().text_color(colors.on_variant).child(theme)),
                         )
                     })
-                    .child(div().label_sm().text_color(colors.on_variant).child(
-                        if starting_preview {
-                            "Starting preview…".to_string()
-                        } else {
-                            status
-                        },
-                    )),
+                    .children((!viewing_source).then(|| {
+                        div().label_sm().text_color(colors.on_variant).child(
+                            if starting_preview {
+                                "Starting preview…".to_string()
+                            } else {
+                                status
+                            },
+                        )
+                    })),
             )
-            .child(
+            .children((!viewing_source).then(|| {
                 div()
                     .flex()
                     .flex_row()
@@ -435,7 +440,7 @@ impl Render for TopBar {
                             .hover(|style| style.bg(colors.container))
                             .on_click(cx.listener(Self::toggle_drawer))
                             .child(icons::sliders(settings_color).w(px(20.)).h(px(20.))),
-                    ),
-            )
+                    )
+            }))
     }
 }

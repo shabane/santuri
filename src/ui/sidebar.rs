@@ -102,6 +102,8 @@ pub struct Sidebar {
     outline_focus: Option<FocusHandle>,
     outline_cursor: usize,
     outline_scroll: gpui::ScrollHandle,
+    tree_scroll: gpui::ScrollHandle,
+    reveal_target: Option<PathBuf>,
 }
 
 impl Sidebar {
@@ -115,6 +117,8 @@ impl Sidebar {
             outline_focus: None,
             outline_cursor: 0,
             outline_scroll: gpui::ScrollHandle::new(),
+            tree_scroll: gpui::ScrollHandle::new(),
+            reveal_target: None,
         }
     }
 
@@ -207,6 +211,19 @@ impl Sidebar {
         self.expanded.clear();
         self.popup = None;
         self.outlining = false;
+        self.reveal_target = None;
+    }
+
+    pub(crate) fn reveal_folder(&mut self, root: &Path, path: &Path, cx: &mut Context<Self>) {
+        self.outlining = false;
+        self.popup = None;
+        self.expanded.extend(
+            path.ancestors()
+                .take_while(|ancestor| ancestor.starts_with(root))
+                .map(Path::to_path_buf),
+        );
+        self.reveal_target = Some(path.to_path_buf());
+        cx.notify();
     }
 
     pub(crate) fn remove_expanded_folders(&mut self, path: &Path) {
@@ -571,24 +588,27 @@ impl Sidebar {
         selected: Option<&PathBuf>,
         cx: &mut Context<Self>,
         colors: Palette,
-    ) -> Vec<AnyElement> {
-        let mut out: Vec<AnyElement> = Vec::new();
+    ) -> Vec<(Option<PathBuf>, AnyElement)> {
+        let mut out = Vec::new();
         for node in nodes {
             match node {
-                Node::File(entry) => out.push(
+                Node::File(entry) => out.push((
+                    None,
                     self.file_row(root, entry, selected == Some(&entry.path), depth, cx, colors)
                         .into_any_element(),
-                ),
+                )),
                 Node::Dir {
                     name,
                     rel,
                     children,
                 } => {
-                    let open = self.expanded.contains(&root.path.join(rel));
-                    out.push(
+                    let path = root.path.join(rel);
+                    let open = self.expanded.contains(&path);
+                    out.push((
+                        Some(path),
                         self.dir_row(root, name, rel, open, depth, cx, colors)
                             .into_any_element(),
-                    );
+                    ));
                     if open {
                         out.extend(self.node_views(
                             root,
@@ -740,7 +760,8 @@ impl Render for Sidebar {
         for tree in &trees {
             let path = tree.path.clone();
             let id = tree.id.clone();
-            rows.push(
+            rows.push((
+                Some(tree.path.clone()),
                 div()
                     .id(id.clone())
                     .debug_selector(move || id.clone().into())
@@ -758,8 +779,13 @@ impl Render for Sidebar {
                     .text_color(colors.on_variant)
                     .child(tree.label.clone())
                     .into_any_element(),
-            );
+            ));
             rows.extend(self.node_views(tree, &tree.nodes, 0, selected.as_ref(), cx, colors));
+        }
+        if let Some(target) = self.reveal_target.take()
+            && let Some(index) = rows.iter().position(|(path, _)| path.as_ref() == Some(&target))
+        {
+            self.tree_scroll.scroll_to_item(index);
         }
 
         div()
@@ -847,8 +873,9 @@ impl Render for Sidebar {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
+                                .track_scroll(&self.tree_scroll)
                                 .gap(px(pt::XS))
-                                .children(rows)
+                                .children(rows.into_iter().map(|(_, element)| element))
                         }),
                 )
             })

@@ -7,6 +7,7 @@
 //! + `cx.open_window` (see `zed-industries/gpui@main:hello_world.rs`).
 
 mod hugo;
+mod tabs;
 mod theme;
 mod ui;
 
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, Entity, IntoElement, KeyBinding, PathPromptOptions,
-    PromptLevel, QuitMode, Role, Task, Window, WindowBounds, WindowOptions, actions, div,
+    PromptLevel, QuitMode, Role, ScrollHandle, Task, Window, WindowBounds, WindowOptions, actions, div,
     prelude::*, px, size,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -28,6 +29,7 @@ use hugo::{
     ContentEntryKind, ContentRoot, FileEntry, HugoServer, NewEntryKind, OpenDoc, PreviewCheckpoint,
     ResolvedProject, open_browser, resolve_project, scan_content_root,
 };
+use tabs::{OpenTab, TabView};
 use theme::{color::Palette, pt, radius, r#type::TextTokens};
 use ui::{
     editor::{DocumentRevision, Editor},
@@ -54,6 +56,9 @@ actions!(
         FindInPost,
         ReplaceInPost,
         OpenOutline,
+        CloseFileTab,
+        NextFileTab,
+        PreviousFileTab,
         CloseEditor,
     ]
 );
@@ -67,6 +72,10 @@ pub struct Root {
     folders: Vec<Vec<PathBuf>>,
     drafts_only: bool,
     quick_picker: Option<ui::quick_open::QuickPicker>,
+    tabs: Vec<OpenTab>,
+    tab_scroll: ScrollHandle,
+    active_tab: Option<PathBuf>,
+    source_view: Option<Entity<ui::source_view::SourceView>>,
     selected: Option<PathBuf>,
     sidebar_visible: bool,
     drawer_open: bool,
@@ -141,6 +150,9 @@ struct TrashTask {
 
 enum LeaveAction {
     Open(PathBuf),
+    SearchMatch { path: PathBuf, line: usize, query: String },
+    OpenSource { path: PathBuf, line: Option<usize> },
+    CloseTab(PathBuf),
     Project(LoadedProject),
     Create(CreateRequest),
     Close,
@@ -207,6 +219,10 @@ impl Root {
             folders,
             drafts_only: false,
             quick_picker: None,
+            tabs: Vec::new(),
+            tab_scroll: ScrollHandle::new(),
+            active_tab: None,
+            source_view: None,
             selected: None,
             sidebar_visible: true,
             drawer_open: false,
@@ -237,6 +253,7 @@ impl Root {
 
     /// Wire child → root handles and window lifecycle after all entities exist.
     fn after_build(&mut self, window: &Window, cx: &mut Context<Self>) {
+        cx.set_prompt_builder(ui::prompt::build);
         window
             .observe_window_appearance(|window, _| window.refresh())
             .detach();
@@ -506,6 +523,10 @@ impl Root {
         self.selected = None;
         self.drafts_only = false;
         self.quick_picker = None;
+        self.tabs.clear();
+        self.tab_scroll = ScrollHandle::new();
+        self.active_tab = None;
+        self.source_view = None;
         self.drawer_open = false;
         self.sidebar_visible = true;
         self.notices.clear();
@@ -527,6 +548,19 @@ impl Root {
 
     fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
         self.drawer_open = !self.drawer_open;
+        cx.notify();
+    }
+
+    fn find_in_post(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_none() || self.source_view.is_some() {
+            self.add_notice("Open a post to find or replace text.".into(), cx);
+            return;
+        }
+        if self.trashing_selected() {
+            return;
+        }
+        self.quick_picker = None;
+        self.editor.update(cx, |editor, cx| editor.show_find(replace, window, cx));
         cx.notify();
     }
 
@@ -918,17 +952,23 @@ impl Root {
     }
 
     /// Open a file through the same save guard as project switching and close.
-    pub fn open_file(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.as_ref() == Some(&path) {
-            return;
-        }
-        if self.can_leave(LeaveAction::Open(path.clone()), cx) {
+    pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.as_ref() == Some(&path)
+            || self.can_leave(LeaveAction::Open(path.clone()), cx)
+        {
             self.load_document(path, cx);
+            self.focus_active_file(window, cx);
         }
     }
 
     fn load_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.path_being_trashed(&path) {
+            return;
+        }
+        if self.selected.as_ref() == Some(&path) {
+            if self.source_view.take().is_some() || self.active_tab.as_ref() != Some(&path) {
+                self.show_tab(path, TabView::Post, cx);
+            }
             return;
         }
         match OpenDoc::load(&path) {
@@ -940,6 +980,22 @@ impl Root {
     }
 
     fn set_document(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
+        let path = doc.path.clone();
+        self.source_view = None;
+        if let Some(tab) = self.tabs.iter_mut()
+            .find(|tab| Some(&tab.path) == self.selected.as_ref())
+        {
+            self.editor.update(cx, |editor, _| {
+                tab.editor_state = (!editor.is_dirty()).then(|| editor.take_tab_state());
+            });
+        }
+        self.replace_document(doc, cx);
+        if let Some(state) = self.show_tab(path, TabView::Post, cx).editor_state.take() {
+            self.editor.update(cx, |editor, _| editor.restore_tab_state(state));
+        }
+    }
+
+    fn replace_document(&mut self, doc: OpenDoc, cx: &mut Context<Self>) {
         if let (Some(path), Some(written)) =
             (&self.selected, self.editor.read(cx).last_save_started())
         {
@@ -964,7 +1020,7 @@ impl Root {
             return;
         }
         match OpenDoc::load(&sel) {
-            Ok(doc) if !self.editor.read(cx).matches_disk(&doc) => self.set_document(doc, cx),
+            Ok(doc) if !self.editor.read(cx).matches_disk(&doc) => self.replace_document(doc, cx),
             Ok(_) => {}
             Err(error) => {
                 self.add_notice(format!("Could not reload {}: {error}", sel.display()), cx);
@@ -1112,12 +1168,12 @@ impl Root {
             &["Cancel", "Move to Trash"],
             cx,
         );
-        self.trash_prompt = Some(cx.spawn(async move |this, cx| {
+        self.trash_prompt = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = response.await;
-            let _ = this.update(cx, |root, cx| {
+            let _ = this.update_in(cx, |root, window, cx| {
                 root.trash_prompt = None;
                 if answer == Ok(1) && root.site.as_ref().is_some_and(|site| site.root == project) {
-                    root.trash_entry(content_root, relative, kind, cx);
+                    root.trash_entry(content_root, relative, kind, window, cx);
                 }
             });
         }));
@@ -1128,6 +1184,7 @@ impl Root {
         content_root: PathBuf,
         relative: PathBuf,
         kind: ContentEntryKind,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.trash_task.is_some() || self.create_task.is_some() {
@@ -1153,23 +1210,23 @@ impl Root {
         let worker = cx.background_executor().spawn(async move {
             site.trash_entry(&content_root, &relative, kind)
         });
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let result = worker.await;
-            let _ = this.update(cx, |root, cx| {
+            let _ = this.update_in(cx, |root, window, cx| {
                 let removed_selection = root.trashing_selected() && result.is_ok();
                 root.trash_task = None;
                 match result {
                     Ok(()) => {
-                        if removed_selection {
-                            // Preserve any input queued before the editor was hidden.
-                            if let Err(error) = root.save_pending(cx) {
-                                root.report_save_error(error, cx);
-                            } else {
-                                root.selected = None;
-                                root.pending_leave = None;
-                                root.drawer_open = false;
-                                root.editor.update(cx, Editor::clear_document);
-                            }
+                        // Preserve any input queued before the editor was hidden.
+                        let save = if removed_selection {
+                            root.save_pending(cx)
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(error) = save {
+                            root.report_save_error(error, cx);
+                        } else {
+                            root.remove_tabs(|path| path.starts_with(&operation_path), window, cx);
                         }
                         root.source_writes
                             .retain(|path, _| !path.starts_with(&operation_path));
@@ -1288,7 +1345,7 @@ impl Root {
         if let Some(path) = self.selected.clone() {
             match OpenDoc::load(&path) {
                 Ok(doc) => {
-                    self.set_document(doc, cx);
+                    self.replace_document(doc, cx);
                     self.refresh_files();
                 }
                 Err(error) => {
@@ -1323,7 +1380,22 @@ impl Root {
             return;
         }
         match request.action {
-            LeaveAction::Open(path) => self.load_document(path, cx),
+            LeaveAction::Open(path) => {
+                self.load_document(path, cx);
+                self.focus_active_file(window, cx);
+            }
+            LeaveAction::SearchMatch { path, line, query } => {
+                self.load_search_match(path, line, &query, cx);
+                self.focus_active_file(window, cx);
+            }
+            LeaveAction::OpenSource { path, line } => {
+                // Discard the confirmed conflict before making the source tab active.
+                if !self.path_being_trashed(&path) {
+                    self.clear_loaded_post(cx);
+                    self.show_source_document(path, line, window, cx);
+                }
+            }
+            LeaveAction::CloseTab(path) => self.remove_tabs(|open| open == path, window, cx),
             LeaveAction::Project(project) => self.activate_project(project, cx),
             LeaveAction::Create(request) => self.create_in_project(request, true, cx),
             LeaveAction::Close => {
@@ -1418,6 +1490,14 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme::color::Palette::for_window(window);
         let moving_open_post = self.trashing_selected();
+        let viewing_source = self.source_view.is_some();
+        let project_root = self.site.as_ref().map(|site| site.root.as_path());
+        let tabs: Vec<_> = self.tabs.iter().map(|tab| ui::tabs::Tab {
+            path: &tab.path,
+            tooltip_path: project_root.and_then(|root| tab.path.strip_prefix(root).ok())
+                .unwrap_or(&tab.path),
+            active: self.active_tab.as_ref() == Some(&tab.path),
+        }).collect();
         div()
             .relative()
             .flex()
@@ -1426,12 +1506,33 @@ impl Render for Root {
             .text_color(colors.on_surface)
             .on_action(cx.listener(|root, _: &OpenProject, _, cx| root.choose_project(cx)))
             .on_action(cx.listener(Self::show_quick_picker))
+            .on_action(cx.listener(Self::show_content_picker))
+            .on_action(cx.listener(Self::show_project_search))
+            .on_action(cx.listener(|root, _: &FindInPost, window, cx| {
+                root.find_in_post(false, window, cx);
+            }))
+            .on_action(cx.listener(|root, _: &ReplaceInPost, window, cx| {
+                root.find_in_post(true, window, cx);
+            }))
             .on_action(cx.listener(|root, _: &OpenOutline, window, cx| {
-                if root.selected.is_some() {
+                if root.selected.is_some() && root.source_view.is_none() {
                     root.sidebar_visible = true;
                     root.sidebar.update(cx, |sidebar, cx| sidebar.focus_outline(window, cx));
                     cx.notify();
                 }
+            }))
+            .on_action(cx.listener(|root, _: &CloseFileTab, window, cx| {
+                if root.quick_picker.is_none() {
+                    if let Some(path) = root.active_tab.clone() {
+                        root.close_tab(path, window, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|root, _: &NextFileTab, window, cx| {
+                root.cycle_tabs(false, window, cx);
+            }))
+            .on_action(cx.listener(|root, _: &PreviousFileTab, window, cx| {
+                root.cycle_tabs(true, window, cx);
             }))
             .on_action(cx.listener(|root, _: &CloseEditor, window, cx| {
                 if root.prepare_close(cx) {
@@ -1447,22 +1548,25 @@ impl Render for Root {
                     .flex()
                     .flex_col()
                     .child(self.top_bar.clone())
+                    .children((!tabs.is_empty()).then(|| {
+                        ui::tabs::render_tabs(&tabs, &self.tab_scroll, cx, colors)
+                    }))
                     .children(crate::ui::notice::render_notices(self, cx, colors))
                     .children(self.render_preview_error(cx, colors))
                     .children(self.render_conflict(cx, colors))
-                    .children(self.selected.as_deref().and_then(|path| {
-                        let project_root = self.site.as_ref().map(|site| site.root.as_path());
+                    .children(self.selected.as_deref().filter(|_| !viewing_source).and_then(|path| {
                         ui::top_bar::file_breadcrumb(path, project_root, colors)
                     }))
-                    .children((!moving_open_post).then(|| self.editor.clone()))
-                    .children(moving_open_post.then(|| {
+                    .children((!moving_open_post && !viewing_source).then(|| self.editor.clone()))
+                    .children(self.source_view.clone())
+                    .children((moving_open_post && !viewing_source).then(|| {
                         div()
                             .p(px(pt::LG))
                             .text_color(colors.on_variant)
                             .child("Moving to Trash…")
                     })),
             )
-            .children((self.drawer_open && !moving_open_post).then(|| self.drawer.clone()))
+            .children((self.drawer_open && !moving_open_post && !viewing_source).then(|| self.drawer.clone()))
             .children(self.render_quick_picker(cx, colors))
     }
 }
@@ -1480,12 +1584,20 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenProject, None),
         KeyBinding::new("cmd-p", ui::quick_open::OpenQuickPicker, None),
         KeyBinding::new("ctrl-p", ui::quick_open::OpenQuickPicker, None),
+        KeyBinding::new("cmd-shift-f", ui::quick_open::OpenContentPicker, None),
+        KeyBinding::new("ctrl-shift-f", ui::quick_open::OpenContentPicker, None),
+        KeyBinding::new("cmd-k", ui::quick_open::OpenProjectSearch, None),
+        KeyBinding::new("ctrl-k", ui::quick_open::OpenProjectSearch, None),
         KeyBinding::new("cmd-shift-o", OpenOutline, None),
         KeyBinding::new("ctrl-shift-o", OpenOutline, None),
         KeyBinding::new("cmd-f", FindInPost, None),
         KeyBinding::new("ctrl-f", FindInPost, None),
         KeyBinding::new("cmd-alt-f", ReplaceInPost, None),
         KeyBinding::new("ctrl-h", ReplaceInPost, None),
+        KeyBinding::new("cmd-w", CloseFileTab, None),
+        KeyBinding::new("ctrl-w", CloseFileTab, None),
+        KeyBinding::new("ctrl-tab", NextFileTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousFileTab, None),
         KeyBinding::new("cmd-q", CloseEditor, None),
         KeyBinding::new("ctrl-q", CloseEditor, None),
         KeyBinding::new("cmd-s", SaveDoc, Some("Editor")),
@@ -1741,6 +1853,83 @@ mod tests {
     }
 
     #[gpui::test]
+    fn file_tabs_switch_and_close_without_losing_edits(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("file-tabs");
+        let window = fixture.open(cx);
+        cx.update(bind_shortcuts);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut view);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| {
+                root.open_file(fixture.second.clone(), window, cx);
+                root.open_file(fixture.second.clone(), window, cx);
+                assert_eq!(root.tabs.len(), 2);
+            });
+        });
+        view.run_until_parked();
+        assert_eq!(OpenDoc::load(&fixture.first).unwrap().body, "Pending First post");
+        view.simulate_input("Another ");
+
+        let first = view.debug_bounds("file-tab:first.md").unwrap();
+        view.simulate_click(first.center(), gpui::Modifiers::none());
+        view.simulate_input("edit ");
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).editor.read(cx).document_body(), "Pending edit First post");
+        });
+        view.simulate_keystrokes("ctrl-z ctrl-z");
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).editor.read(cx).document_body(), "First post");
+        });
+        view.simulate_keystrokes("ctrl-tab");
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).active_tab.as_ref(), Some(&fixture.second));
+        });
+        view.simulate_keystrokes("ctrl-shift-tab");
+
+        let close_second = view.debug_bounds("close-file-tab:second.md").unwrap();
+        view.simulate_click(close_second.center(), gpui::Modifiers::none());
+        view.run_until_parked();
+        assert!(view.debug_bounds("file-tab:second.md").is_none());
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).active_tab.as_ref(), Some(&fixture.first));
+        });
+        assert_eq!(OpenDoc::load(&fixture.second).unwrap().body, "Another Second post");
+
+        view.simulate_input("Final ");
+        view.simulate_keystrokes("ctrl-w");
+        view.run_until_parked();
+        assert!(view.debug_bounds("file-tabs").is_none());
+        assert_eq!(OpenDoc::load(&fixture.first).unwrap().body, "Final First post");
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert!(root.read(cx).selected.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn closing_a_file_tab_keeps_conflicting_edits_until_the_user_decides(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("file-tab-conflict");
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        type_pending_edit(&mut view);
+        fs::write(&fixture.first, "Written by another editor").unwrap();
+        let close = view.debug_bounds("close-file-tab:first.md").unwrap();
+        view.simulate_click(close.center(), gpui::Modifiers::none());
+        view.run_until_parked();
+        assert_pending_post_is_open(&mut view, &fixture.first);
+        let leave = view.debug_bounds("recovery-leave").unwrap();
+        view.simulate_click(leave.center(), gpui::Modifiers::none());
+        view.run_until_parked();
+        assert!(view.debug_bounds("file-tabs").is_none());
+        assert_eq!(fs::read_to_string(&fixture.first).unwrap(), "Written by another editor");
+    }
+
+    #[gpui::test]
     fn opening_a_draft_from_the_writing_header_saves_the_current_post(cx: &mut TestAppContext) {
         let fixture = PostFixture::new("switch-via-draft-menu");
         let window = fixture.open(cx);
@@ -1881,7 +2070,7 @@ mod tests {
         view.simulate_input("Newer ");
         let reload = view.debug_bounds("recovery-reload").unwrap();
         view.simulate_click(reload.center(), gpui::Modifiers::none());
-        cx.simulate_prompt_answer("Cancel");
+        view.simulate_keystrokes("escape");
         view.run_until_parked();
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
@@ -1891,7 +2080,7 @@ mod tests {
         });
 
         view.simulate_click(reload.center(), gpui::Modifiers::none());
-        cx.simulate_prompt_answer("Discard Edits and Reload");
+        click_confirmation_action(&mut view, "confirmation-action-1");
         view.run_until_parked();
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
@@ -1971,6 +2160,171 @@ mod tests {
         view.simulate_click(item.center(), gpui::Modifiers::none());
     }
 
+    fn click_confirmation_action(view: &mut VisualTestContext, action: &'static str) {
+        let button = view.debug_bounds(action).expect("confirmation button");
+        view.simulate_click(button.center(), gpui::Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn search_shortcuts_find_text_and_reveal_content_folders(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("search-content-tree");
+        let folder = fixture.dir.join("content/reference/راهنما");
+        fs::create_dir_all(&folder).unwrap();
+        let window = fixture.open(cx);
+        cx.update(bind_shortcuts);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+        });
+        view.run_until_parked();
+
+        view.simulate_keystrokes("ctrl-p");
+        assert!(view.debug_bounds("quick-open-overlay").is_some());
+        view.simulate_keystrokes("ctrl-f");
+        assert!(view.debug_bounds("quick-open-overlay").is_none());
+        assert!(view.debug_bounds("post-find-bar").is_some());
+        view.simulate_input("post");
+        let replace = view.debug_bounds("find-show-replace").unwrap();
+        view.simulate_click(replace.center(), gpui::Modifiers::none());
+        view.simulate_input("Updated");
+        let replace_all = view.debug_bounds("find-replace-all").unwrap();
+        view.simulate_click(replace_all.center(), gpui::Modifiers::none());
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).editor.read(cx).document_body(), "First Updated");
+        });
+
+        view.simulate_keystrokes("ctrl-shift-f");
+        view.simulate_input("content/reference/راهنما");
+        view.simulate_keystrokes("enter");
+        assert!(view.debug_bounds("quick-open-overlay").is_none());
+        assert!(view.debug_bounds("dir-reference/راهنما").is_some());
+
+        view.simulate_keystrokes("ctrl-shift-f");
+        view.simulate_input("second.md");
+        view.simulate_keystrokes("enter");
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&fixture.second));
+        });
+        assert_eq!(fs::read_to_string(&fixture.first).unwrap(), "First Updated");
+    }
+
+    #[gpui::test]
+    fn project_search_shortcut_reads_unsaved_text_and_jumps_to_other_posts(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let fixture = PostFixture::new("universal-search");
+        fs::write(&fixture.second, "+++\ntitle = 'Second'\n+++\nIntro\n\nA unique match here").unwrap();
+        let window = fixture.open(cx);
+        cx.update(bind_shortcuts);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+        });
+        view.run_until_parked();
+
+        view.simulate_input("جستجوی زنده ");
+        view.simulate_keystrokes("ctrl-k");
+        view.simulate_input("جستجوی زنده");
+        view.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(110));
+        view.run_until_parked();
+        assert!(view.debug_bounds("quick-open-result-0").is_some());
+        assert_eq!(fs::read_to_string(&fixture.first).unwrap(), "First post");
+        view.simulate_keystrokes("escape ctrl-k");
+        view.simulate_input("unique match");
+        view.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(110));
+        view.run_until_parked();
+        assert!(view.debug_bounds("quick-open-result-0").is_some());
+        view.simulate_keystrokes("enter ctrl-c");
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&fixture.second));
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("unique match")
+        );
+    }
+
+    #[gpui::test]
+    fn project_search_opens_a_source_file_at_the_match(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("source-search");
+        let config = fixture.dir.join("config");
+        fs::create_dir(&config).unwrap();
+        fs::write(
+            config.join("custom.toml"),
+            format!("{}\nbrand = 'offscreen-match'\n", "# comment\n".repeat(120)),
+        ).unwrap();
+        let window = fixture.open(cx);
+        cx.update(bind_shortcuts);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+        });
+        view.run_until_parked();
+
+        view.simulate_keystrokes("ctrl-k");
+        view.simulate_input("offscreen-match");
+        view.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(110));
+        view.run_until_parked();
+        assert!(view.debug_bounds("quick-open-result-0").is_some());
+        view.simulate_keystrokes("enter");
+        view.run_until_parked();
+        assert!(view.debug_bounds("source-view").is_some());
+        assert!(view.debug_bounds("source-line-122").is_some());
+        let first = view.debug_bounds("file-tab:first.md").unwrap();
+        let source = view.debug_bounds("file-tab:custom.toml").unwrap();
+        view.simulate_click(first.center(), gpui::Modifiers::none());
+        view.run_until_parked();
+        assert!(view.debug_bounds("source-view").is_none());
+        view.simulate_click(source.center(), gpui::Modifiers::none());
+        view.run_until_parked();
+        assert!(view.debug_bounds("source-line-122").is_some());
+        view.simulate_keystrokes("escape");
+        view.run_until_parked();
+        assert!(view.debug_bounds("source-view").is_none());
+        assert!(view.debug_bounds("file-tab:custom.toml").is_none());
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&fixture.first));
+            assert_eq!(root.read(cx).active_tab.as_ref(), Some(&fixture.first));
+        });
+    }
+
+    #[gpui::test]
+    fn trash_confirmation_uses_the_editor_palette_and_defaults_to_cancel(cx: &mut TestAppContext) {
+        let fixture = PostFixture::new("sidebar-trash-theme");
+        let window = fixture.open(cx);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            root.update(cx, |root, cx| root.open_project(&fixture.dir, cx));
+        });
+        view.run_until_parked();
+
+        click_tree_command(&mut view, "dir-posts", "trash-content-entry");
+        let dialog = view.debug_bounds("confirmation").unwrap();
+        view.update(|window, _| {
+            assert!(window.has_active_prompt());
+            let expected = Palette::for_window(window).drawer.into();
+            let width = f32::from(dialog.size.width) * window.scale_factor();
+            assert!(window.painted_quads().iter().any(|quad| {
+                quad.background.as_solid() == Some(expected)
+                    && (quad.bounds.size.width.0 - width).abs() <= 1.0
+            }));
+        });
+        view.simulate_keystrokes("enter");
+        view.run_until_parked();
+        assert!(view.debug_bounds("confirmation").is_none());
+        assert!(fixture.first.is_file());
+    }
+
     #[gpui::test]
     #[ignore = "moves disposable files to the operating system Trash"]
     fn file_tree_trashes_files_and_folders_after_confirmation(cx: &mut TestAppContext) {
@@ -1988,30 +2342,37 @@ mod tests {
         let folder = view.debug_bounds("dir-posts").unwrap();
         view.simulate_click(folder.center(), gpui::Modifiers::none());
         let file = "file:posts/first.md";
+        let second = view.debug_bounds("file:posts/second.md").unwrap();
+        view.simulate_click(second.center(), gpui::Modifiers::none());
+        let first = view.debug_bounds("file-tab:first.md").unwrap();
+        view.simulate_click(first.center(), gpui::Modifiers::none());
         click_tree_command(&mut view, file, "trash-content-entry");
-        cx.simulate_prompt_answer("Cancel");
+        click_confirmation_action(&mut view, "confirmation-action-0");
         view.run_until_parked();
         assert!(fixture.first.is_file());
 
         click_tree_command(&mut view, file, "trash-content-entry");
-        cx.simulate_prompt_answer("Move to Trash");
+        click_confirmation_action(&mut view, "confirmation-action-1");
         view.run_until_parked();
         assert!(!fixture.first.exists());
         assert!(fixture.second.is_file());
         assert!(view.debug_bounds(file).is_none());
+        assert!(view.debug_bounds("file-tab:first.md").is_none());
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
-            assert!(root.read(cx).selected.is_none());
+            assert_eq!(root.read(cx).selected.as_ref(), Some(&fixture.second));
+            assert_eq!(root.read(cx).active_tab.as_ref(), Some(&fixture.second));
         });
 
         let row = view.debug_bounds("file:posts/second.md").unwrap();
         view.simulate_click(row.center(), gpui::Modifiers::none());
         type_pending_edit(&mut view);
         click_tree_command(&mut view, "dir-posts", "trash-content-entry");
-        cx.simulate_prompt_answer("Move to Trash");
+        view.simulate_keystrokes("tab enter");
         view.run_until_parked();
         assert!(!posts.exists());
         assert!(view.debug_bounds("dir-posts").is_none());
+        assert!(view.debug_bounds("file-tabs").is_none());
         view.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
             assert!(root.read(cx).selected.is_none());
